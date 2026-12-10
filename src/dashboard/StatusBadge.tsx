@@ -41,6 +41,12 @@ const STATUS_CONFIG: Record<
     text: "text-rose-700",
     border: "border-rose-200",
   },
+  rejected_after_interview: {
+    label: "Rejected After Interview",
+    bg: "bg-purple-50",
+    text: "text-purple-700",
+    border: "border-purple-200",
+  },
 };
 
 const ALL_STATUSES: ApplicationStatus[] = [
@@ -49,6 +55,7 @@ const ALL_STATUSES: ApplicationStatus[] = [
   "interview",
   "offer",
   "rejected",
+  "rejected_after_interview",
 ];
 
 export const StatusBadge: React.FC<StatusBadgeProps> = ({

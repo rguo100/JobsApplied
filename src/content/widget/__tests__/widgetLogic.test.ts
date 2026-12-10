@@ -473,6 +473,17 @@ const tests: TestCase[] = [
       assert(shadow.innerHTML.includes("id=\"btn-undo\""), "Undo button must be available");
     },
   },
+  {
+    name: "Scenario 18: Rejected After Interview renders its distinct label",
+    run: () => {
+      const widget = new LinkedInWidget({ onMarkApplied: async () => {}, onUndo: async () => {} });
+      widget.setState({ mode: "applied", job: mockJobA, application: { ...mockApplicationA, status: "rejected_after_interview" } });
+      const shadow = (widget.getRootElement() as any).shadowRoot as MockShadowRoot;
+      assert(shadow.innerHTML.includes("Rejected After Interview"));
+      assert(shadow.innerHTML.includes("text-rejected-after-interview"));
+      assert(!shadow.innerHTML.includes(">Applied<"));
+    },
+  },
 ];
 
 console.log("Running LinkedIn Widget unit tests...");

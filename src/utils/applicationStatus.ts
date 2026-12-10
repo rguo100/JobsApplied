@@ -9,6 +9,7 @@ import { ApplicationStatus } from "../types/application";
  * - "applied"   -> "Applied"
  * - "interview" -> "Interview"
  * - "rejected"  -> "Rejected"
+ * - "rejected_after_interview" -> "Rejected After Interview"
  * - "offer"     -> "Offer"
  * - "saved"     -> "Saved"
  */
@@ -22,6 +23,8 @@ export function getApplicationStatusLabel(
       return "Interview";
     case "rejected":
       return "Rejected";
+    case "rejected_after_interview":
+      return "Rejected After Interview";
     case "offer":
       return "Offer";
     case "saved":

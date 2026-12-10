@@ -7,6 +7,7 @@ export type ApplicationStatus =
   | "saved"
   | "interview"
   | "rejected"
+  | "rejected_after_interview"
   | "offer";
 
 export interface Application {

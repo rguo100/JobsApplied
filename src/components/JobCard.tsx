@@ -117,6 +117,8 @@ export const JobCard: React.FC<JobCardProps> = ({
         return "bg-amber-50/90 border-amber-200";
       case "rejected":
         return "bg-rose-50/90 border-rose-200";
+      case "rejected_after_interview":
+        return "bg-purple-50/90 border-purple-200";
       case "offer":
         return "bg-emerald-50/90 border-emerald-200";
       case "applied":
@@ -131,6 +133,8 @@ export const JobCard: React.FC<JobCardProps> = ({
         return "text-amber-800";
       case "rejected":
         return "text-rose-800";
+      case "rejected_after_interview":
+        return "text-purple-800";
       case "offer":
         return "text-emerald-800";
       case "applied":
@@ -145,6 +149,8 @@ export const JobCard: React.FC<JobCardProps> = ({
         return "text-amber-700";
       case "rejected":
         return "text-rose-700";
+      case "rejected_after_interview":
+        return "text-purple-700";
       case "offer":
         return "text-emerald-700";
       case "applied":
@@ -159,6 +165,8 @@ export const JobCard: React.FC<JobCardProps> = ({
         return "bg-amber-100/80 text-amber-800 border-amber-200";
       case "rejected":
         return "bg-rose-100/80 text-rose-800 border-rose-200";
+      case "rejected_after_interview":
+        return "bg-purple-100/80 text-purple-800 border-purple-200";
       case "offer":
         return "bg-emerald-100/80 text-emerald-800 border-emerald-200";
       case "applied":

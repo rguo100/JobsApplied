@@ -101,6 +101,7 @@ function createMockApp(status: ApplicationStatus): Application {
 assert.equal(getApplicationStatusLabel("applied"), "Applied");
 assert.equal(getApplicationStatusLabel("interview"), "Interview");
 assert.equal(getApplicationStatusLabel("rejected"), "Rejected");
+assert.equal(getApplicationStatusLabel("rejected_after_interview"), "Rejected After Interview");
 assert.equal(getApplicationStatusLabel("offer"), "Offer");
 assert.equal(getApplicationStatusLabel("saved"), "Saved");
 
@@ -121,6 +122,10 @@ const rejectedApp = createMockApp("rejected");
 assert.equal(isPopupApplicationTracked(rejectedApp), true);
 assert.equal(rejectedApp.status, "rejected");
 assert.equal(getApplicationStatusLabel(rejectedApp.status), "Rejected");
+
+const rejectedAfterInterviewApp = createMockApp("rejected_after_interview");
+assert.equal(isPopupApplicationTracked(rejectedAfterInterviewApp), true);
+assert.equal(getApplicationStatusLabel(rejectedAfterInterviewApp.status), "Rejected After Interview");
 
 const offerApp = createMockApp("offer");
 assert.equal(isPopupApplicationTracked(offerApp), true);

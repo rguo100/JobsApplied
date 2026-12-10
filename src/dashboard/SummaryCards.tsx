@@ -41,6 +41,14 @@ export const SummaryCards: React.FC<SummaryCardsProps> = ({ counts }) => {
       borderColor: "border-gray-200",
     },
     {
+      label: "Rejected After Interview",
+      count: counts.rejectedAfterInterview,
+      icon: XCircle,
+      colorBg: "bg-purple-50",
+      colorText: "text-purple-600",
+      borderColor: "border-gray-200",
+    },
+    {
       label: "Offer",
       count: counts.offer,
       icon: Award,
@@ -51,7 +59,7 @@ export const SummaryCards: React.FC<SummaryCardsProps> = ({ counts }) => {
   ];
 
   return (
-    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 mb-6">
+    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 mb-6">
       {cards.map((card) => {
         const IconComponent = card.icon;
         return (

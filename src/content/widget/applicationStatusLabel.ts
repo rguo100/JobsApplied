@@ -12,6 +12,8 @@ export function getApplicationStatusLabel(
       return "Interview";
     case "rejected":
       return "Rejected";
+    case "rejected_after_interview":
+      return "Rejected After Interview";
     case "offer":
       return "Offer";
     default:

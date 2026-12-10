@@ -15,6 +15,7 @@ export interface SummaryCounts {
   applied: number;
   interview: number;
   rejected: number;
+  rejectedAfterInterview: number;
   offer: number;
 }
 
@@ -111,6 +112,7 @@ export function calculateSummaryCounts(applications: Application[]): SummaryCoun
   let applied = 0;
   let interview = 0;
   let rejected = 0;
+  let rejectedAfterInterview = 0;
   let offer = 0;
 
   for (const app of applications) {
@@ -123,6 +125,9 @@ export function calculateSummaryCounts(applications: Application[]): SummaryCoun
         break;
       case "rejected":
         rejected++;
+        break;
+      case "rejected_after_interview":
+        rejectedAfterInterview++;
         break;
       case "offer":
         offer++;
@@ -137,6 +142,7 @@ export function calculateSummaryCounts(applications: Application[]): SummaryCoun
     applied,
     interview,
     rejected,
+    rejectedAfterInterview,
     offer,
   };
 }

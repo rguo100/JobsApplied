@@ -79,6 +79,7 @@ export const FilterBar: React.FC<FilterBarProps> = ({
               <option value="applied">Applied</option>
               <option value="interview">Interview</option>
               <option value="rejected">Rejected</option>
+              <option value="rejected_after_interview">Rejected After Interview</option>
               <option value="offer">Offer</option>
             </select>
             <div className="pointer-events-none absolute inset-y-0 right-0 flex items-center pr-2.5 text-gray-400">

@@ -32,7 +32,7 @@ const newApplied = createApplicationSavePayload(
 assert.notEqual(newApplied.appliedAt, null);
 assert.ok("createdAt" in newApplied);
 
-for (const status of ["interview", "offer", "rejected", "saved"] as const) {
+for (const status of ["interview", "offer", "rejected", "rejected_after_interview", "saved"] as const) {
   const existing = application(status, originalAppliedAt);
   const payload = createApplicationSavePayload(application(status, null), existing, serverTimestamp);
   assert.equal("appliedAt" in payload, false, `${status} save must not overwrite appliedAt`);
@@ -55,7 +55,7 @@ const firstAppliedSave = createApplicationSavePayload(
 assert.notEqual(firstAppliedSave.appliedAt, null);
 
 let roundTrip = application("applied", originalAppliedAt);
-for (const status of ["interview", "offer", "rejected", "applied"] as const) {
+for (const status of ["interview", "offer", "rejected", "rejected_after_interview", "applied"] as const) {
   roundTrip = {
     ...roundTrip,
     ...createApplicationStatusUpdate(

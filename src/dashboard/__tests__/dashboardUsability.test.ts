@@ -51,6 +51,7 @@ const mockApps: Application[] = [
   makeApp("1", "Affirm", "Software Engineer II", "applied", new Date(2026, 8, 20)),
   makeApp("2", "Stripe", "Staff Frontend Architect", "interview", new Date(2026, 8, 25)),
   makeApp("3", "MongoDB", "Senior Backend Engineer", "rejected", new Date(2026, 8, 15)),
+  makeApp("7", "Shopify", "Platform Engineer", "rejected_after_interview", new Date(2026, 8, 16)),
   makeApp("4", "Wealthsimple", "Engineering Lead", "offer", new Date(2026, 8, 26)),
   makeApp("5", "Robinhood", "Senior Software Engineer", "applied", new Date(2026, 8, 22)),
   makeApp("6", "Affirm", "Product Engineer", "interview", new Date(2026, 8, 18)),
@@ -86,7 +87,7 @@ const mockApps: Application[] = [
     companyFilter: "all",
     sortBy: "newest",
   });
-  assert.equal(emptySearchResult.length, 6);
+  assert.equal(emptySearchResult.length, 7);
 
   console.log("✓ PASS: Requirement 1: Dashboard search filters by company & title (case-insensitive & whitespace trimmed)");
 }
@@ -120,6 +121,15 @@ const mockApps: Application[] = [
   assert.equal(rejectedOnly.length, 1);
   assert.equal(rejectedOnly[0].company, "MongoDB");
 
+  const rejectedAfterInterviewOnly = filterAndSortApplications(mockApps, {
+    searchQuery: "",
+    statusFilter: "rejected_after_interview",
+    companyFilter: "all",
+    sortBy: "newest",
+  });
+  assert.equal(rejectedAfterInterviewOnly.length, 1);
+  assert.equal(rejectedAfterInterviewOnly[0].company, "Shopify");
+
   const offerOnly = filterAndSortApplications(mockApps, {
     searchQuery: "",
     statusFilter: "offer",
@@ -129,14 +139,14 @@ const mockApps: Application[] = [
   assert.equal(offerOnly.length, 1);
   assert.equal(offerOnly[0].company, "Wealthsimple");
 
-  console.log("✓ PASS: Requirement 2: Status filter isolates Applied, Interview, Rejected, Offer statuses");
+  console.log("✓ PASS: Requirement 2: Status filter isolates Applied, Interview, both rejection statuses, and Offer");
 }
 
 // Requirement 3: Company Filter
 {
   // 3a: Extract unique companies dynamically and sort alphabetically
   const companies = extractUniqueCompanies(mockApps);
-  assert.deepEqual(companies, ["Affirm", "MongoDB", "Robinhood", "Stripe", "Wealthsimple"]);
+  assert.deepEqual(companies, ["Affirm", "MongoDB", "Robinhood", "Shopify", "Stripe", "Wealthsimple"]);
 
   // 3b: No hardcoding: dynamic additions sort accurately
   const dynamicApps = [
@@ -146,7 +156,7 @@ const mockApps: Application[] = [
   const updatedCompanies = extractUniqueCompanies(dynamicApps);
   assert.equal(updatedCompanies[0], "Affirm");
   assert.equal(updatedCompanies[1], "Airbnb");
-  assert.equal(updatedCompanies.length, 6);
+  assert.equal(updatedCompanies.length, 7);
 
   // 3c: Filter by specific company
   const stripeOnly = filterAndSortApplications(mockApps, {
@@ -172,7 +182,7 @@ const mockApps: Application[] = [
   });
   assert.equal(newestSorted[0].company, "Wealthsimple"); // Sep 26
   assert.equal(newestSorted[1].company, "Stripe");       // Sep 25
-  assert.equal(newestSorted[5].company, "MongoDB");      // Sep 15
+  assert.equal(newestSorted[6].company, "MongoDB");      // Sep 15
 
   // 4b: Oldest (earliest timestamp first)
   const oldestSorted = filterAndSortApplications(mockApps, {
@@ -182,7 +192,7 @@ const mockApps: Application[] = [
     sortBy: "oldest",
   });
   assert.equal(oldestSorted[0].company, "MongoDB");      // Sep 15
-  assert.equal(oldestSorted[5].company, "Wealthsimple"); // Sep 26
+  assert.equal(oldestSorted[6].company, "Wealthsimple"); // Sep 26
 
   // 4c: Company A-Z (alphabetical by company)
   const companyAscSorted = filterAndSortApplications(mockApps, {
@@ -194,7 +204,8 @@ const mockApps: Application[] = [
   assert.equal(companyAscSorted[0].company, "Affirm");
   assert.equal(companyAscSorted[1].company, "Affirm");
   assert.equal(companyAscSorted[2].company, "MongoDB");
-  assert.equal(companyAscSorted[5].company, "Wealthsimple");
+  assert.equal(companyAscSorted[5].company, "Stripe");
+  assert.equal(companyAscSorted[6].company, "Wealthsimple");
 
   console.log("✓ PASS: Requirement 4: Sorting by Newest, Oldest, and Company A-Z operates accurately");
 }
@@ -202,10 +213,11 @@ const mockApps: Application[] = [
 // Requirement 5: Summary Counts
 {
   const counts = calculateSummaryCounts(mockApps);
-  assert.equal(counts.total, 6);
+  assert.equal(counts.total, 7);
   assert.equal(counts.applied, 2);
   assert.equal(counts.interview, 2);
   assert.equal(counts.rejected, 1);
+  assert.equal(counts.rejectedAfterInterview, 1);
   assert.equal(counts.offer, 1);
 
   // Invariant: Filters/searches must NOT mutate or reduce the overall summary counts
@@ -216,10 +228,10 @@ const mockApps: Application[] = [
     sortBy: "newest",
   });
   assert.equal(filtered.length, 1);
-  // Overall summary count remains 6, NOT 1
-  assert.equal(counts.total, 6, "Overall summary count must never decrease when filtering");
+  // Overall summary count remains 7, NOT 1
+  assert.equal(counts.total, 7, "Overall summary count must never decrease when filtering");
 
-  console.log("✓ PASS: Requirement 5: Summary counts compute Total, Applied, Interview, Rejected, Offer across all apps");
+  console.log("✓ PASS: Requirement 5: Summary counts keep both rejection categories separate");
 }
 
 // Requirement 6: Empty States
@@ -235,7 +247,7 @@ const mockApps: Application[] = [
     companyFilter: "all",
     sortBy: "newest",
   });
-  assert.equal(mockApps.length, 6);
+  assert.equal(mockApps.length, 7);
   assert.equal(noMatch.length, 0);
 
   console.log("✓ PASS: Requirement 6: Empty state conditions (zero database vs zero filter results) correctly identified");

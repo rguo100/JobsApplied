@@ -24,7 +24,7 @@ function application(status: ApplicationStatus): Application {
 
 assert.equal(isPopupApplicationTracked(null), false, "missing document must be Not tracked");
 
-for (const status of ["applied", "interview", "offer", "rejected", "saved"] as const) {
+for (const status of ["applied", "interview", "offer", "rejected", "rejected_after_interview", "saved"] as const) {
   assert.equal(
     isPopupApplicationTracked(application(status)),
     true,
@@ -44,7 +44,7 @@ assert.equal(
 );
 
 let roundTrip = application("applied");
-for (const status of ["interview", "offer", "rejected", "applied"] as const) {
+for (const status of ["interview", "offer", "rejected", "rejected_after_interview", "applied"] as const) {
   roundTrip = {
     ...roundTrip,
     ...createApplicationStatusUpdate(
@@ -60,6 +60,7 @@ assert.equal(roundTrip.createdAt, originalCreatedAt, "status round trip must pre
 assert.equal(getApplicationStatusLabel("applied"), "Applied");
 assert.equal(getApplicationStatusLabel("interview"), "Interview");
 assert.equal(getApplicationStatusLabel("rejected"), "Rejected");
+assert.equal(getApplicationStatusLabel("rejected_after_interview"), "Rejected After Interview");
 assert.equal(getApplicationStatusLabel("offer"), "Offer");
 assert.equal(getApplicationStatusLabel("saved"), "Saved");
 

@@ -203,6 +203,11 @@ export class LinkedInWidget {
         color: #be123c;
         border: 1px solid #fecdd3;
       }
+      .pill-rejected-after-interview {
+        background: #f3e8ff;
+        color: #7e22ce;
+        border: 1px solid #e9d5ff;
+      }
       .pill-offer {
         background: #ecfdf5;
         color: #047857;
@@ -237,6 +242,9 @@ export class LinkedInWidget {
       }
       .text-rejected {
         color: #b91c1c;
+      }
+      .text-rejected-after-interview {
+        color: #7e22ce;
       }
       .text-offer {
         color: #047857;
@@ -419,6 +427,13 @@ export class LinkedInWidget {
       } else if (currentStatus === "rejected") {
         statusInfoHtml = `
           <div class="status-info text-rejected">
+            <span class="status-text">${statusLabel}</span>
+            <span class="text-date">${dateStr}</span>
+          </div>
+        `;
+      } else if (currentStatus === "rejected_after_interview") {
+        statusInfoHtml = `
+          <div class="status-info text-rejected-after-interview">
             <span class="status-text">${statusLabel}</span>
             <span class="text-date">${dateStr}</span>
           </div>

@@ -237,6 +237,8 @@ try {
     status: "saved",
   }));
   assert.equal((await getDoc(oldApplicationRef)).exists(), true);
+  await assertSucceeds(updateDoc(oldApplicationRef, { status: "rejected_after_interview" }));
+  assert.equal((await getDoc(oldApplicationRef)).data().status, "rejected_after_interview");
 
   // Universal tracking continues to use the owner-scoped applications
   // collection. Greenhouse uses its canonical ATS identity; an ordinary web

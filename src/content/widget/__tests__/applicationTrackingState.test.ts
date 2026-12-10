@@ -21,7 +21,7 @@ function application(status: ApplicationStatus): Application {
   };
 }
 
-for (const status of ["applied", "interview", "offer", "rejected", "saved"] as const) {
+for (const status of ["applied", "interview", "offer", "rejected", "rejected_after_interview", "saved"] as const) {
   const app = application(status);
   const state = deriveApplicationTrackingState(app);
   assert.equal(state.mode, "applied", `${status} document must remain tracked`);
@@ -39,6 +39,7 @@ const transitions: ApplicationStatus[] = [
   "interview",
   "offer",
   "rejected",
+  "rejected_after_interview",
   "applied",
 ];
 let current = application("applied");
