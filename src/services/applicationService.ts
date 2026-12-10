@@ -10,7 +10,8 @@ import {
   Timestamp,
   WithFieldValue,
 } from "firebase/firestore";
-import { db, isFirebaseConfigured } from "../firebase/config";
+import { isFirebaseConfigured } from "../firebase/appConfig";
+import { db } from "../firebase/firestore";
 import { Application, ApplicationStatus, getApplicationDocId } from "../types/application";
 import type { Job } from "../types/job";
 import { createApplicationStatusUpdate } from "./applicationStatusUpdate";

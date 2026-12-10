@@ -7,14 +7,17 @@ import { defineConfig } from 'vite';
 export default defineConfig(() => {
   return {
     base: './',
+    // The Dashboard has no public static assets of its own. Do not copy the
+    // extension manifest into the Hosting release.
+    publicDir: false as const,
     plugins: [
       react(),
       tailwindcss(),
       {
         name: 'ensure-index-html',
-        closeBundle() {
-          const webHtmlPath = path.resolve(__dirname, 'dist-web/web.html');
-          const indexHtmlPath = path.resolve(__dirname, 'dist-web/index.html');
+        writeBundle() {
+          const webHtmlPath = path.resolve(__dirname, 'dist-hosting/web.html');
+          const indexHtmlPath = path.resolve(__dirname, 'dist-hosting/index.html');
           if (fs.existsSync(webHtmlPath) && !fs.existsSync(indexHtmlPath)) {
             fs.copyFileSync(webHtmlPath, indexHtmlPath);
           }
@@ -27,7 +30,7 @@ export default defineConfig(() => {
       },
     },
     build: {
-      outDir: 'dist-web',
+      outDir: 'dist-hosting',
       emptyOutDir: true,
       rollupOptions: {
         input: {

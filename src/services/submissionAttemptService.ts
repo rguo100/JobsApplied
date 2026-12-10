@@ -5,7 +5,8 @@ import {
   runTransaction,
   serverTimestamp,
 } from "firebase/firestore";
-import { db, isFirebaseConfigured } from "../firebase/config";
+import { isFirebaseConfigured } from "../firebase/appConfig";
+import { db } from "../firebase/firestore";
 import { parseAtsJobId } from "../types/ats";
 import type {
   SubmissionAttempt,

@@ -1,4 +1,4 @@
-import { app, isFirebaseConfigured } from "./config";
+import { app, isFirebaseConfigured } from "./appConfig";
 import {
   getAuth,
   GoogleAuthProvider,

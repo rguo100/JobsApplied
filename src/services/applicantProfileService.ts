@@ -1,5 +1,6 @@
 import { doc, getDoc, runTransaction, serverTimestamp } from "firebase/firestore/lite";
-import { profileDb, isFirebaseConfigured } from "../firebase/config";
+import { isFirebaseConfigured } from "../firebase/appConfig";
+import { profileDb } from "../firebase/firestore";
 import type {
   ApplicantProfile,
   ApplicantProfileInput,
