@@ -121,6 +121,7 @@ export class WidgetManager {
       const trackingState = deriveApplicationTrackingState(msg.application);
       this.widget?.setState({
         ...trackingState,
+        canMutate: msg.safeMutation !== false,
         errorMessage: null,
         isMutating: false,
       });
@@ -334,6 +335,7 @@ export class WidgetManager {
         mode: this.isAuthenticated ? "loading" : "not_authenticated",
         job,
         application: null,
+        canMutate: true,
         isMutating: false,
         errorMessage: null,
       });
@@ -373,7 +375,6 @@ export class WidgetManager {
   public scheduleMountCheck() {
     if (this.mountCheckScheduled) return;
     this.mountCheckScheduled = true;
-    console.log("[AppliedYet] mount scheduled");
     requestAnimationFrame(() => {
       this.mountCheckScheduled = false;
       if (this.currentJob) {

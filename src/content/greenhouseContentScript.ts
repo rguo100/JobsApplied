@@ -230,6 +230,7 @@ function renderAssociation(shadow: ShadowRoot, response: GreenhouseAssociationRe
 }
 
 async function initializeAsyncFeatures(shadow: ShadowRoot, detection: NonNullable<ReturnType<typeof detectGreenhouseJob>>): Promise<void> {
+  console.info("[AppliedYet Discovery] greenhouse-destination-detected", { atsJobId: detection.identity.canonicalId });
   const title = (document.querySelector("h1")?.textContent || "").trim();
   const showAssociation = (response: GreenhouseAssociationResponse) => renderAssociation(shadow, response, async (candidate) => {
     const message: GreenhouseConfirmLinkMessage = { type: "GREENHOUSE_CONFIRM_LINK", sessionId: candidate.sessionId, atsJobId: detection.identity.canonicalId, canonicalUrl: detection.canonicalUrl, title };
@@ -237,7 +238,10 @@ async function initializeAsyncFeatures(shadow: ShadowRoot, detection: NonNullabl
     catch (error) { showAssociation({ status: "error", atsJobId: detection.identity.canonicalId, error: error instanceof Error ? error.message : "Linking failed." }); }
   });
   const detected: GreenhouseDetectedMessage = { type: "GREENHOUSE_JOB_DETECTED", atsJobId: detection.identity.canonicalId, canonicalUrl: detection.canonicalUrl, title };
-  sendMessage<GreenhouseAssociationResponse>(detected).then(showAssociation).catch((error) => {
+  sendMessage<GreenhouseAssociationResponse>(detected).then((response) => {
+    console.info("[AppliedYet Discovery] greenhouse-discovery-response", { atsJobId: detection.identity.canonicalId, status: response.status, linkedInPostingId: response.linkedInPostingId });
+    showAssociation(response);
+  }).catch((error) => {
     console.warn("[AppliedYet Greenhouse] LinkedIn association unavailable", error);
     showAssociation({ status: "error", atsJobId: detection.identity.canonicalId, error: error instanceof Error ? error.message : "Association failed." });
   });

@@ -21,6 +21,16 @@ export function createApplicationSavePayload<TServerTimestamp>(
     updatedAt: createServerTimestamp(),
   };
 
+  if (application.atsJobId) {
+    if (existingApplication?.atsJobId && existingApplication.atsJobId !== application.atsJobId) {
+      throw new Error("Application is already linked to another ATS job.");
+    }
+    payload.trackingVersion = application.trackingVersion || 2;
+    payload.atsJobId = application.atsJobId;
+    payload.atsProvider = application.atsProvider;
+    if (application.atsUrl) payload.atsUrl = application.atsUrl;
+  }
+
   if (!existingApplication) {
     payload.createdAt = createServerTimestamp();
     payload.appliedAt =

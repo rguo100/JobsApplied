@@ -1,4 +1,4 @@
-import { extractLinkedInJob } from "./linkedinJobExtractor";
+import { extractLinkedInJob, getActiveDetailPane } from "./linkedinJobExtractor";
 import {
   ExtensionMessage,
   Job,
@@ -10,14 +10,41 @@ import {
 import { WidgetManager } from "./widget/widgetManager";
 import { createAnimationFrameCoalescer } from "./animationFrameCoalescer";
 import {
-  isExternalApplyAction,
+  classifyExternalApplyAction,
   LinkedInApplyStartedMessage,
+  LinkedInAtsDiscoveredMessage,
 } from "./linkedinApplyDiscovery";
+import { extractLinkedInApplyDestination } from "./linkedinApplyDestination";
 
 console.log("[AppliedYet] content script initialized");
 
 let lastJobId: string | null = null;
 let lastExtractedJob: Job | null = null;
+const preNavigationDiscoveries = new Set<string>();
+let destinationDiscoveryTimer: ReturnType<typeof setTimeout> | null = null;
+
+function discoverVisibleAtsDestination(job: Job): void {
+  const pane = getActiveDetailPane(document);
+  if (!pane) return;
+  const detection = extractLinkedInApplyDestination(pane);
+  if (!detection) return;
+  const key = `${job.externalJobId}:${detection.identity.canonicalId}`;
+  if (preNavigationDiscoveries.has(key)) return;
+  preNavigationDiscoveries.add(key);
+  console.info("[AppliedYet Discovery] pre-navigation-destination-detected", { postingId: job.externalJobId, atsJobId: detection.identity.canonicalId });
+  const message: LinkedInAtsDiscoveredMessage = { type: "LINKEDIN_ATS_DISCOVERED", job, atsJobId: detection.identity.canonicalId, canonicalUrl: detection.canonicalUrl };
+  chrome.runtime.sendMessage(message).then((response) => {
+    if (response?.success) {
+      console.info("[AppliedYet Discovery] pre-navigation-association-succeeded", { postingId: job.externalJobId, atsJobId: detection.identity.canonicalId, outcome: response.outcome || "persisted" });
+    } else {
+      preNavigationDiscoveries.delete(key);
+      console.warn("[AppliedYet Discovery] pre-navigation-association-failed", { postingId: job.externalJobId, atsJobId: detection.identity.canonicalId, outcome: response?.outcome || "failed" });
+    }
+  }).catch((error) => {
+    preNavigationDiscoveries.delete(key);
+    console.warn("[AppliedYet Discovery] pre-navigation-association-failed", { postingId: job.externalJobId, atsJobId: detection.identity.canonicalId, error: error instanceof Error ? error.message : "delivery-failed" });
+  });
+}
 
 function notifyJobUpdated(job: Job) {
   try {
@@ -40,22 +67,39 @@ const widgetManager = new WidgetManager();
 
 // Capture the user's explicit external Apply action before same-tab navigation
 // can tear down this content script. Easy Apply stays entirely out of scope.
-document.addEventListener("click", (event) => {
+let lastDiscoveryPostingId: string | null = null;
+let lastDiscoveryAt = 0;
+
+function beginExternalApplyDiscovery(event: Event) {
   const target = event.target;
-  if (!(target instanceof Element) || !isExternalApplyAction(target)) return;
+  if (!(target instanceof Element)) return;
+  const classification = classifyExternalApplyAction(target);
+  if (!classification.matches) return;
   const job = extractLinkedInJob(document, window.location.href);
-  if (!job) return;
+  if (!job) { console.warn("[AppliedYet Discovery] apply-click-rejected", { reason: "no-linkedin-job" }); return; }
+  const now = Date.now();
+  if (lastDiscoveryPostingId === job.externalJobId && now - lastDiscoveryAt < 5_000) return;
+  lastDiscoveryPostingId = job.externalJobId;
+  lastDiscoveryAt = now;
+  console.info("[AppliedYet Discovery] apply-click-detected", { postingId: job.externalJobId });
   const message: LinkedInApplyStartedMessage = {
     type: "LINKEDIN_APPLY_STARTED",
     job,
   };
-  chrome.runtime.sendMessage(message).catch(() => {
+  chrome.runtime.sendMessage(message).then(() => {
+    console.info("[AppliedYet Discovery] session-message-delivered", { postingId: job.externalJobId });
+  }).catch((error) => {
+    console.warn("[AppliedYet Discovery] session-message-failed", { postingId: job.externalJobId, error: error instanceof Error ? error.message : "delivery-failed" });
     // Navigation may dispose the page immediately; the background owns persistence.
   });
-}, true);
+}
+
+// pointerdown runs before LinkedIn's click/navigation handlers. click remains
+// as a keyboard/accessibility fallback; deduplication avoids two sessions.
+document.addEventListener("pointerdown", beginExternalApplyDiscovery, true);
+document.addEventListener("click", beginExternalApplyDiscovery, true);
 
 function updateJobExtraction(): Job | null {
-  console.log("[AppliedYet] extraction");
   const job = extractLinkedInJob(document, window.location.href);
 
   // Notify the inline widget manager of current job detection
@@ -67,10 +111,16 @@ function updateJobExtraction(): Job | null {
       lastJobId = job.externalJobId;
       lastExtractedJob = job;
       notifyJobUpdated(lastExtractedJob);
+      if (destinationDiscoveryTimer) clearTimeout(destinationDiscoveryTimer);
+      destinationDiscoveryTimer = setTimeout(() => {
+        const current = extractLinkedInJob(document, window.location.href);
+        if (current?.externalJobId === job.externalJobId) discoverVisibleAtsDestination(current);
+      }, 150);
     } else if (lastExtractedJob && hasBetterJobMetadata(lastExtractedJob, job)) {
       lastExtractedJob = mergeJobMetadata(lastExtractedJob, job);
       notifyJobUpdated(lastExtractedJob);
     }
+    if (!isNewJob) discoverVisibleAtsDestination(job);
   }
   return job;
 }

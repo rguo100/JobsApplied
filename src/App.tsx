@@ -4,11 +4,11 @@ import { Application, normalizeWebJobUrl } from "./types/application";
 import { JobCard } from "./components/JobCard";
 import { AuthProvider, useAuth } from "./context/AuthContext";
 import {
-  subscribeToApplication,
   markJobAsApplied,
   saveJobAsInProgress,
   deleteApplication,
 } from "./services/applicationService";
+import { canTakeVisiblePostingAction, subscribeToResolvedApplicationStatus } from "./services/applicationStatusResolver";
 import {
   BookmarkCheck,
   RefreshCw,
@@ -59,6 +59,7 @@ function PopupContent() {
   const [applicationLoading, setApplicationLoading] = useState<boolean>(false);
   const [applicationError, setApplicationError] = useState<string | null>(null);
   const [isMutating, setIsMutating] = useState<boolean>(false);
+  const [canMutateResolved, setCanMutateResolved] = useState<boolean>(true);
 
   // Tracks the active job ID for SPA safety and stale-response rejection
   const currentActiveJobIdRef = useRef<string | null>(null);
@@ -215,16 +216,17 @@ function PopupContent() {
 
     let isDisposed = false;
 
-    const unsubscribe = subscribeToApplication(
+    const subscription = subscribeToResolvedApplicationStatus(
       user.uid,
-      currentJob.source,
-      activeJobId,
-      (updatedApp) => {
+      { source: currentJob.source, externalJobId: activeJobId },
+      (resolution) => {
         // Guard against stale asynchronous callbacks if the user rapidly navigated away
         if (isDisposed || currentActiveJobIdRef.current !== activeJobId) {
           return;
         }
+        const updatedApp = resolution.kind === "direct" ? resolution.application : resolution.kind === "canonical" ? resolution.application || null : null;
         setApplication(updatedApp);
+        setCanMutateResolved(canTakeVisiblePostingAction(resolution));
         setApplicationLoading(false);
         setApplicationError(null);
       },
@@ -241,7 +243,7 @@ function PopupContent() {
     return () => {
       isDisposed = true;
       try {
-        unsubscribe();
+        subscription.dispose();
       } catch {
         // Safe cleanup
       }
@@ -532,6 +534,7 @@ function PopupContent() {
               applicationLoading={applicationLoading}
               applicationError={applicationError}
               isMutating={isMutating}
+              canMutate={canMutateResolved}
               onMarkApplied={handleMarkAsApplied}
               onSaveInProgress={handleSaveInProgress}
               onUndo={handleUndo}

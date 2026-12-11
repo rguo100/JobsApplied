@@ -16,7 +16,7 @@ import { Application, ApplicationDocument, ApplicationStatus, getApplicationDocI
 import type { Job } from "../types/job";
 import { createApplicationStatusUpdate } from "./applicationStatusUpdate";
 import { createApplicationSavePayload } from "./applicationSavePayload";
-import { upsertAtsJob } from "./atsJobService";
+import { resolveLinkedInPostingAtsIdentity, upsertAtsJob } from "./atsJobService";
 import { confirmSubmissionAttempt, createSubmissionAttempt } from "./submissionAttemptService";
 
 async function ensureGreenhouseAtsJob(uid: string, job: Job): Promise<void> {
@@ -41,6 +41,20 @@ async function recordGreenhouseManualConfirmation(uid: string, job: Job): Promis
     userConfirmed: true,
   });
   await confirmSubmissionAttempt(uid, attemptId, { method: "manual" });
+}
+
+/** A previously verified discovery can safely decorate a later user-created
+ * LinkedIn record. Non-resolved results intentionally leave it unlinked. */
+async function getVerifiedLinkedInAtsMetadata(uid: string, job: Job): Promise<Partial<Application>> {
+  if (job.source !== "linkedin") return {};
+  const resolution = await resolveLinkedInPostingAtsIdentity(uid, job.externalJobId);
+  if (resolution.kind !== "resolved") return {};
+  return {
+    trackingVersion: 2,
+    atsJobId: resolution.identity.canonicalId,
+    atsProvider: resolution.identity.provider,
+    atsUrl: resolution.atsJob.canonicalUrl,
+  };
 }
 
 function isFallbackCompany(company?: string | null): boolean {
@@ -207,11 +221,19 @@ export async function markJobAsApplied(uid: string, job: Job): Promise<void> {
 
   await ensureGreenhouseAtsJob(uid, job);
   await recordGreenhouseManualConfirmation(uid, job);
+  const linkedInAtsMetadata = await getVerifiedLinkedInAtsMetadata(uid, job);
   const docRef = getApplicationDocRef(uid, job.source, job.externalJobId);
   const existingSnap = await getDoc(docRef);
   const existingApplication = existingSnap.exists()
     ? (existingSnap.data() as Application)
     : null;
+  if (
+    existingApplication?.atsJobId &&
+    linkedInAtsMetadata.atsJobId &&
+    existingApplication.atsJobId !== linkedInAtsMetadata.atsJobId
+  ) {
+    throw new Error("Application is already linked to another ATS job.");
+  }
 
   const existingCompany = existingApplication?.company;
   const existingLocation = existingApplication?.location;
@@ -245,7 +267,7 @@ export async function markJobAsApplied(uid: string, job: Job): Promise<void> {
       atsJobId: job.externalJobId,
       atsProvider: "greenhouse" as const,
       atsUrl: job.url,
-    } : {}),
+    } : linkedInAtsMetadata),
   };
 
   await setDoc(docRef, payload, { merge: true });
@@ -264,6 +286,7 @@ export async function saveJobAsInProgress(uid: string, job: Job): Promise<void> 
   }
 
   await ensureGreenhouseAtsJob(uid, job);
+  const linkedInAtsMetadata = await getVerifiedLinkedInAtsMetadata(uid, job);
   await saveApplication(uid, {
     source: job.source,
     externalJobId: job.externalJobId,
@@ -278,7 +301,7 @@ export async function saveJobAsInProgress(uid: string, job: Job): Promise<void> 
       atsJobId: job.externalJobId,
       atsProvider: "greenhouse" as const,
       atsUrl: job.url,
-    } : {}),
+    } : linkedInAtsMetadata),
   });
 }
 

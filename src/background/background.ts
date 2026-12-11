@@ -2,10 +2,10 @@ import { auth, isFirebaseConfigured } from "../firebase/config";
 import { onAuthStateChanged, GoogleAuthProvider, signInWithCredential } from "firebase/auth/web-extension";
 import { isInvalidCredentialError, evictCachedAuthToken } from "../utils/authRecovery";
 import {
-  subscribeToApplication,
   markJobAsApplied,
   deleteApplication,
 } from "../services/applicationService";
+import { canTakeVisiblePostingAction, subscribeToResolvedApplicationStatus } from "../services/applicationStatusResolver";
 import { ExtensionMessage, Job } from "../types/job";
 import { Application } from "../types/application";
 import {
@@ -14,7 +14,8 @@ import {
   isCurrentSubscription,
 } from "./subscriptionGeneration";
 import { linkLinkedInPostingToAtsJob } from "../services/atsJobService";
-import type { LinkedInApplyStartedMessage } from "../content/linkedinApplyDiscovery";
+import type { LinkedInApplyStartedMessage, LinkedInAtsDiscoveredMessage } from "../content/linkedinApplyDiscovery";
+import { detectGreenhouseJob } from "../content/greenhouse/greenhouseDetection";
 import type {
   GreenhouseAssociationResponse,
   GreenhouseConfirmLinkMessage,
@@ -96,6 +97,7 @@ async function linkDiscoverySession(
   message: GreenhouseDetectedMessage | GreenhouseConfirmLinkMessage
 ): Promise<GreenhouseAssociationResponse> {
   try {
+    logMessageStage("discovery", "association-transaction-started", { postingId: session.sourceJob.externalJobId, atsJobId: message.atsJobId });
     const uid = await requireAuthenticatedUid();
     await linkLinkedInPostingToAtsJob(uid, session.sourceJob.externalJobId, {
       atsJobId: message.atsJobId,
@@ -109,12 +111,14 @@ async function linkDiscoverySession(
         candidate.sessionId === session.sessionId ? updated : candidate
       )
     );
+    logMessageStage("discovery", "association-transaction-succeeded", { postingId: session.sourceJob.externalJobId, atsJobId: message.atsJobId });
     return {
       status: "linked",
       atsJobId: message.atsJobId,
       linkedInPostingId: session.sourceJob.externalJobId,
     };
   } catch (error) {
+    logMessageStage("discovery", "association-transaction-failed", { postingId: session.sourceJob.externalJobId, atsJobId: message.atsJobId, error: error instanceof Error ? error.message : "unknown" });
     return {
       status: "error",
       atsJobId: message.atsJobId,
@@ -126,13 +130,14 @@ async function linkDiscoverySession(
 async function handleDiscoveryMessage(
   message:
     | LinkedInApplyStartedMessage
+    | LinkedInAtsDiscoveredMessage
     | GreenhouseDetectedMessage
     | GreenhouseConfirmLinkMessage
     | GreenhouseProfileGetMessage
     | GreenhouseProfileSaveMessage,
   sender: chrome.runtime.MessageSender,
   requestId = diagnosticRequestId(message)
-): Promise<GreenhouseAssociationResponse | GreenhouseProfileResponse | { success: boolean }> {
+): Promise<GreenhouseAssociationResponse | GreenhouseProfileResponse | { success: boolean; outcome?: "persisted" | "rejected" | "failed" }> {
   if (message.type === "GREENHOUSE_PROFILE_GET") {
     try {
       const uid = await requireAuthenticatedUid(requestId);
@@ -195,13 +200,39 @@ async function handleDiscoveryMessage(
   }
 
   if (message.type === "LINKEDIN_APPLY_STARTED") {
-    if (sender.tab?.id === undefined) return { success: false };
+    if (sender.tab?.id === undefined) { logMessageStage(requestId, "session-rejected", { reason: "missing-source-tab" }); return { success: false }; }
     const sessions = await readDiscoverySessions();
     sessions.push(
       createDiscoverySession(createSessionId(), sender.tab.id, message.job, Date.now())
     );
     await writeDiscoverySessions(sessions);
+    logMessageStage(requestId, "session-created", { postingId: message.job.externalJobId, sessionCount: sessions.length });
     return { success: true };
+  }
+
+  if (message.type === "LINKEDIN_ATS_DISCOVERED") {
+    const senderUrl = sender.url || "";
+    const validSender = /^https:\/\/(?:www\.)?linkedin\.com\/jobs(?:\/|\?|$)/.test(senderUrl);
+    const detection = detectGreenhouseJob(message.canonicalUrl);
+    if (!validSender || !detection || detection.identity.canonicalId !== message.atsJobId || message.job.source !== "linkedin" || !message.job.externalJobId) {
+      logMessageStage(requestId, "pre-navigation-association-skipped", { reason: "invalid-evidence" });
+      return { success: false, outcome: "rejected" };
+    }
+    try {
+      const uid = await requireAuthenticatedUid(requestId);
+      logMessageStage(requestId, "pre-navigation-association-started", { postingId: message.job.externalJobId, atsJobId: detection.identity.canonicalId });
+      await linkLinkedInPostingToAtsJob(uid, message.job.externalJobId, {
+        atsJobId: detection.identity.canonicalId,
+        canonicalUrl: detection.canonicalUrl,
+        company: message.job.company,
+        title: message.job.title,
+      });
+      logMessageStage(requestId, "pre-navigation-association-succeeded", { postingId: message.job.externalJobId, atsJobId: detection.identity.canonicalId });
+      return { success: true, outcome: "persisted" };
+    } catch (error) {
+      logMessageStage(requestId, "pre-navigation-association-failed", { postingId: message.job.externalJobId, atsJobId: detection.identity.canonicalId, error: error instanceof Error ? error.message : "unknown" });
+      return { success: false, outcome: "failed" };
+    }
   }
 
   const targetTabId = sender.tab?.id;
@@ -229,6 +260,7 @@ async function handleDiscoveryMessage(
     message.atsJobId,
     Date.now()
   );
+  logMessageStage(requestId, "session-match", { kind: resolution.kind, atsJobId: message.atsJobId, candidates: resolution.candidates.length });
   if (resolution.kind === "linked" && resolution.session) {
     return {
       status: "linked",
@@ -365,6 +397,7 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
       !("type" in message) ||
       ![
         "LINKEDIN_APPLY_STARTED",
+        "LINKEDIN_ATS_DISCOVERED",
         "GREENHOUSE_JOB_DETECTED",
         "GREENHOUSE_CONFIRM_LINK",
         "GREENHOUSE_PROFILE_GET",
@@ -378,6 +411,7 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
     handleDiscoveryMessage(
       message as
         | LinkedInApplyStartedMessage
+        | LinkedInAtsDiscoveredMessage
         | GreenhouseDetectedMessage
         | GreenhouseConfirmLinkMessage
         | GreenhouseProfileGetMessage
@@ -388,7 +422,7 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
       .then((response) => {
         sendResponse(response);
         logMessageStage(requestId, "response-delivered", {
-          status: "status" in response ? response.status : "success",
+          status: "status" in response ? response.status : ("success" in response && response.success ? "success" : "failed"),
         });
       })
       .catch((error) => {
@@ -480,18 +514,23 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onConnect) {
         currentState.subscription = null;
 
         const uid = auth.currentUser.uid;
-        const unsubscribe = subscribeToApplication(
+        const resolvedSubscription = subscribeToResolvedApplicationStatus(
           uid,
-          source,
-          externalJobId,
-          (application: Application | null) => {
+          { source: source as Job["source"], externalJobId },
+          (resolution) => {
             if (!isCurrentSubscription(activePorts.get(port), generation)) return;
+            const application = resolution.kind === "direct"
+              ? resolution.application
+              : resolution.kind === "canonical" && resolution.application
+                ? resolution.application : null;
             try {
               port.postMessage({
                 type: "APPLICATION_DATA",
                 source,
                 externalJobId,
                 application,
+                safeMutation: canTakeVisiblePostingAction(resolution),
+                resolutionKind: resolution.kind,
               } as ExtensionMessage);
             } catch {
               // Port closed
@@ -514,13 +553,13 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onConnect) {
 
         const stateAfterSetup = activePorts.get(port);
         if (!stateAfterSetup || !isCurrentSubscription(stateAfterSetup, generation)) {
-          unsubscribe();
+          resolvedSubscription.dispose();
           return;
         }
         stateAfterSetup.subscription = {
           source,
           externalJobId,
-          unsubscribe,
+          unsubscribe: resolvedSubscription.dispose,
         };
         return;
       }

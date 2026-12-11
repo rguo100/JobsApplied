@@ -5,7 +5,7 @@ import {
   assertSucceeds,
   initializeTestEnvironment,
 } from "@firebase/rules-unit-testing";
-import { deleteDoc, doc, getDoc, setDoc, updateDoc, writeBatch, Timestamp } from "firebase/firestore";
+import { collection, deleteDoc, doc, getDoc, getDocs, query, setDoc, updateDoc, where, writeBatch, Timestamp } from "firebase/firestore";
 
 const projectId = "appliedyet-rules-test";
 const rules = await readFile(new URL("../firestore.rules", import.meta.url), "utf8");
@@ -43,6 +43,25 @@ try {
     linkedInPostingIds: ["4470021362", "4470029105"],
     updatedAt: Timestamp.now(),
   }));
+  // A discovered LinkedIn posting is allowed to exist solely in the verified
+  // ATS association index. This is not an application or submission attempt.
+  const discoveredPostingId = "4470030001";
+  await assertSucceeds(updateDoc(atsRef, {
+    linkedInPostingIds: ["4470021362", "4470029105", discoveredPostingId],
+    updatedAt: Timestamp.now(),
+  }));
+  const reverseMatches = await getDocs(query(
+    collection(userA, "users", "user-a", "atsJobs"),
+    where("linkedInPostingIds", "array-contains", discoveredPostingId)
+  ));
+  assert.equal(reverseMatches.size, 1, "owner can resolve an ATS association by LinkedIn posting ID");
+  assert.equal(reverseMatches.docs[0].data().atsJobId, atsJobId);
+  assert.equal((await getDoc(doc(userA, "users", "user-a", "applications", `linkedin_${discoveredPostingId}`))).exists(), false);
+  assert.equal((await getDoc(doc(userA, "users", "user-a", "submissionAttempts", `discovery_${discoveredPostingId}`))).exists(), false);
+  await assertFails(getDocs(query(
+    collection(userB, "users", "user-a", "atsJobs"),
+    where("linkedInPostingIds", "array-contains", discoveredPostingId)
+  )));
 
   const invalidAtsRef = doc(userA, "users", "user-a", "atsJobs", "invalid");
   await assertFails(setDoc(invalidAtsRef, { ...atsData, atsJobId: "invalid" }));

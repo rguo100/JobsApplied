@@ -22,6 +22,7 @@ export interface WidgetState {
   isMutating: boolean;
   errorMessage: string | null;
   confirmingUndo: boolean;
+  canMutate: boolean;
 }
 
 /**
@@ -80,6 +81,7 @@ export class LinkedInWidget {
       isMutating: false,
       errorMessage: null,
       confirmingUndo: false,
+      canMutate: true,
     };
 
     this.render();
@@ -109,7 +111,7 @@ export class LinkedInWidget {
   }
 
   private render() {
-    const { mode, job, application, isMutating, errorMessage, confirmingUndo } = this.state;
+    const { mode, job, application, isMutating, errorMessage, confirmingUndo, canMutate } = this.state;
 
     if (mode !== this.lastRenderedMode) {
       this.lastRenderedMode = mode;
@@ -467,7 +469,7 @@ export class LinkedInWidget {
         <div class="status-line">
           ${statusInfoHtml}
           ${
-            !confirmingUndo
+            !confirmingUndo && canMutate
               ? `<button id="btn-undo" class="btn btn-outline" ${isMutating ? "disabled" : ""}>
                    ${isMutating ? '<div class="spinner"></div>' : ""}
                    <span>Undo</span>
@@ -514,10 +516,10 @@ export class LinkedInWidget {
             </svg>
             <span class="status-text">Not applied</span>
           </div>
-          <button id="btn-mark-applied" class="btn btn-primary" ${isMutating ? "disabled" : ""}>
+          ${canMutate ? `<button id="btn-mark-applied" class="btn btn-primary" ${isMutating ? "disabled" : ""}>
             ${isMutating ? '<div class="spinner"></div>' : ""}
             <span>Mark as Applied</span>
-          </button>
+          </button>` : ""}
         </div>
       `;
     }

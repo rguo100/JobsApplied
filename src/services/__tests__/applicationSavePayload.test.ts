@@ -74,4 +74,26 @@ const saveAfterRoundTrip = createApplicationSavePayload(
 );
 assert.equal("appliedAt" in saveAfterRoundTrip, false);
 
+const verifiedAtsId = "greenhouse:affirm:8040753003";
+const discoveredPostingPayload = createApplicationSavePayload(
+  {
+    ...application("saved", null),
+    trackingVersion: 2,
+    atsJobId: verifiedAtsId,
+    atsProvider: "greenhouse",
+    atsUrl: "https://job-boards.greenhouse.io/affirm/jobs/8040753003",
+  },
+  null,
+  serverTimestamp
+);
+assert.equal(discoveredPostingPayload.atsJobId, verifiedAtsId);
+assert.equal(discoveredPostingPayload.atsProvider, "greenhouse");
+assert.equal(discoveredPostingPayload.status, "saved", "canonical metadata must not change the existing status vocabulary");
+assert.equal(discoveredPostingPayload.appliedAt, null, "saving a discovered posting must not mark it applied");
+assert.throws(() => createApplicationSavePayload(
+  { ...application("saved", null), atsJobId: "greenhouse:affirm:999", atsProvider: "greenhouse" },
+  { ...application("saved", null), atsJobId: verifiedAtsId, atsProvider: "greenhouse" },
+  serverTimestamp
+));
+
 console.log("Application save payload appliedAt tests passed.");

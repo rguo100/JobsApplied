@@ -27,6 +27,7 @@ interface JobCardProps {
   applicationLoading: boolean;
   applicationError: string | null;
   isMutating: boolean;
+  canMutate: boolean;
   onMarkApplied: () => Promise<void>;
   onSaveInProgress: () => Promise<void>;
   onUndo: () => Promise<void>;
@@ -60,6 +61,7 @@ export const JobCard: React.FC<JobCardProps> = ({
   applicationLoading,
   applicationError,
   isMutating,
+  canMutate,
   onMarkApplied,
   onSaveInProgress,
   onUndo,
@@ -301,7 +303,7 @@ export const JobCard: React.FC<JobCardProps> = ({
       </div>
 
       {/* Actions Section */}
-      <div className="pt-1">
+      {canMutate && <div className="pt-1">
         {isTracked ? (
           /* Applied State: Shows Undo Button with inline confirmation */
           confirmingUndo ? (
@@ -387,7 +389,7 @@ export const JobCard: React.FC<JobCardProps> = ({
             </button>
           </div>
         )}
-      </div>
+      </div>}
     </div>
   );
 };
