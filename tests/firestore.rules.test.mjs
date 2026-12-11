@@ -240,6 +240,20 @@ try {
   await assertSucceeds(updateDoc(oldApplicationRef, { status: "rejected_after_interview" }));
   assert.equal((await getDoc(oldApplicationRef)).data().status, "rejected_after_interview");
 
+  // Legacy records can omit source/externalJobId. Dashboard mutations use the
+  // authoritative document ID and must remain owner-scoped and preserve dates.
+  const legacyApplicationRef = doc(userA, "users", "user-a", "applications", "legacy-missing-identity-a");
+  await assertSucceeds(setDoc(legacyApplicationRef, {
+    company: "Affirm",
+    title: "Legacy Backend Engineer",
+    status: "applied",
+    appliedAt: now,
+  }));
+  await assertSucceeds(updateDoc(legacyApplicationRef, { status: "interview" }));
+  assert.equal((await getDoc(legacyApplicationRef)).data().appliedAt.toMillis(), now.toMillis());
+  await assertFails(updateDoc(doc(userB, "users", "user-a", "applications", legacyApplicationRef.id), { status: "rejected" }));
+  await assertFails(deleteDoc(doc(userB, "users", "user-a", "applications", legacyApplicationRef.id)));
+
   // Universal tracking continues to use the owner-scoped applications
   // collection. Greenhouse uses its canonical ATS identity; an ordinary web
   // job keeps its full, job-significant URL identity.

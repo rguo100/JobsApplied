@@ -1,7 +1,14 @@
 import { strict as assert } from "node:assert";
-import type { Application, ApplicationStatus } from "../../types/application";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { createRoot } from "react-dom/client";
+import { flushSync } from "react-dom";
+import { parseHTML } from "linkedom";
+import type { Application, ApplicationDocument, ApplicationStatus } from "../../types/application";
+import { ApplicationTable } from "../ApplicationTable";
 import {
   calculateSummaryCounts,
+  deduplicateVerifiedAtsApplications,
   extractUniqueCompanies,
   filterAndSortApplications,
   getApplicationTimestampMillis,
@@ -25,12 +32,13 @@ function makeApp(
   status: ApplicationStatus,
   appliedDate: Date | null,
   location: string = "Remote"
-): Application {
+): ApplicationDocument {
   const appliedAt = appliedDate ? (createMockTimestamp(appliedDate) as any) : null;
   const createdAt = createMockTimestamp(new Date(2026, 8, 1)) as any;
   const updatedAt = createMockTimestamp(new Date(2026, 8, 1)) as any;
 
   return {
+    documentId: `test_${externalJobId}`,
     source: "linkedin",
     externalJobId,
     company,
@@ -45,6 +53,141 @@ function makeApp(
 }
 
 console.log("Running Day 6 Usability & Usability Tests...");
+
+function legacyApplication(documentId: string, company: string, title: string, location: string): ApplicationDocument {
+  const timestamp = createMockTimestamp(new Date(2026, 10, 24)) as any;
+  // Legacy snapshots can omit source and externalJobId. The Dashboard must
+  // retain their Firestore document ID without fabricating either field.
+  return {
+    documentId,
+    company,
+    title,
+    location,
+    url: "",
+    status: "applied",
+    appliedAt: timestamp,
+    createdAt: timestamp,
+    updatedAt: timestamp,
+  } as ApplicationDocument;
+}
+
+// Rendering this component server-side validates the DOM and class contract.
+// It does not measure browser layout; desktop and mobile overflow still need
+// a manual browser check.
+{
+  const longLocation = "At Affirm, we're using today's technology to build a better financial future for millions of people.";
+  const unbrokenLocation = "x".repeat(2_048);
+  const longCompany = "A company name long enough to require truncation in the fixed table column";
+  const longTitle = "A very long job title that must not make the Dashboard table exceed its intended width";
+  const unbrokenTitle = "z".repeat(2_048);
+  const tableApps: ApplicationDocument[] = [
+    makeApp(
+      "layout-long",
+      longCompany,
+      longTitle,
+      "applied",
+      new Date(2026, 8, 23),
+      longLocation
+    ),
+    makeApp(
+      "layout-unbroken",
+      "Normal Company",
+      unbrokenTitle,
+      "interview",
+      new Date(2026, 8, 22),
+      unbrokenLocation
+    ),
+    makeApp("layout-empty", "Another Company", "Another Title", "saved", null, ""),
+  ];
+
+  const markup = renderToStaticMarkup(
+    React.createElement(ApplicationTable, {
+      applications: tableApps,
+      onStatusChange: async () => {},
+      onRequestDelete: () => {},
+    })
+  );
+
+  assert.ok(markup.includes("max-w-full overflow-x-auto overscroll-x-contain"));
+  assert.ok(markup.includes("min-w-[960px] table-fixed"));
+  assert.equal((markup.match(/<col /g) || []).length, 6, "all six visible columns must remain present");
+  for (const header of ["Company", "Job Title", "Status", "Applied Date", "Source", "Actions"]) {
+    assert.ok(markup.includes(`>${header}<`), `${header} column must remain visible`);
+  }
+  assert.ok(!markup.includes(">Location<"), "Location must not render as a table column");
+  assert.ok(!markup.includes("At Affirm, we"), "paragraph-length Location metadata must not affect table markup");
+  assert.ok(!markup.includes(unbrokenLocation), "unbroken Location metadata must not affect table markup");
+  assert.ok(markup.includes(`title="${longCompany}"`), "long company names must remain accessible by tooltip");
+  assert.ok(markup.includes(longTitle), "long job titles must render completely");
+  assert.ok(markup.includes(unbrokenTitle), "unbroken job titles must render completely");
+  assert.ok(markup.includes("whitespace-normal break-words"), "Job Title must wrap safely without truncation");
+  assert.ok(markup.includes("truncate"), "Company must retain ellipsis truncation");
+  assert.ok(markup.includes("Sep 23, 2026"), "stored applied dates must continue rendering");
+  assert.ok(markup.includes("Rejected After Interview"), "existing status selections must remain available");
+  assert.ok(markup.includes("Open Job"));
+  assert.ok(markup.includes("Delete"));
+
+  console.log("✓ PASS: Requirement 0: Six-column table excludes Location while wrapping complete job titles with constrained controls and dates");
+}
+
+// Client-side reconciliation regression: distinct Firestore document IDs must
+// replace legacy rows correctly when a broad search narrows to one result.
+{
+  const instacart = makeApp("instacart-client", "Instacart", "Backend Engineer", "applied", new Date(2026, 10, 25));
+  const legacyAffirmA = legacyApplication("legacy-affirm-a", "Affirm", "Software Engineer I, Backend (Streaming Infra)", "Instacart promoted metadata");
+  const legacyAffirmB = legacyApplication("legacy-affirm-b", "Affirm", "Senior Software Engineer, Backend (Workload Safety)", "Gitl job description metadata");
+  const broadRows = filterAndSortApplications([instacart, legacyAffirmA, legacyAffirmB], {
+    searchQuery: "",
+    statusFilter: "all",
+    companyFilter: "all",
+    sortBy: "newest",
+  });
+  const instacartRows = filterAndSortApplications(broadRows, {
+    searchQuery: "Instacart",
+    statusFilter: "all",
+    companyFilter: "all",
+    sortBy: "newest",
+  });
+  const gitlRows = filterAndSortApplications(broadRows, {
+    searchQuery: "Gitl",
+    statusFilter: "all",
+    companyFilter: "all",
+    sortBy: "newest",
+  });
+
+  assert.equal(instacartRows.length, 1);
+  assert.equal(gitlRows.length, 0);
+  assert.equal(new Set(broadRows.map((app) => app.documentId)).size, 3, "legacy rows require distinct document identities");
+
+  const { document, window } = parseHTML('<!doctype html><html><body><div id="root"></div></body></html>');
+  (globalThis as any).window = window;
+  (globalThis as any).document = document;
+
+  const root = createRoot(document.getElementById("root")!);
+  const render = (applications: ApplicationDocument[]) => {
+    flushSync(() => root.render(React.createElement(ApplicationTable, {
+      applications,
+      onStatusChange: async () => {},
+      onRequestDelete: () => {},
+    })));
+  };
+
+  render(broadRows);
+  assert.equal(document.querySelectorAll("tbody tr").length, 3);
+  assert.ok(document.body.textContent?.includes("Streaming Infra"));
+
+  render(instacartRows);
+  assert.equal(document.querySelectorAll("tbody tr").length, 1);
+  assert.ok(document.body.textContent?.includes("Instacart"));
+  assert.ok(!document.body.textContent?.includes("Streaming Infra"));
+  assert.ok(!document.body.textContent?.includes("Workload Safety"));
+
+  render(gitlRows);
+  assert.equal(document.querySelectorAll("tbody tr").length, 0);
+  flushSync(() => root.unmount());
+
+  console.log("✓ PASS: Requirement 0b: Firestore document IDs prevent stale legacy rows during client-side search reconciliation");
+}
 
 // Fixture data representing diverse user applications
 const mockApps: Application[] = [
@@ -140,6 +283,63 @@ const mockApps: Application[] = [
   assert.equal(offerOnly[0].company, "Wealthsimple");
 
   console.log("✓ PASS: Requirement 2: Status filter isolates Applied, Interview, both rejection statuses, and Offer");
+}
+
+// Requirement 2b: Keyword search is strictly Company + Job Title. Locations
+// can contain malformed job-description text, but must never create results.
+{
+  const hiddenInstacartMetadata = `Promoted by hirer. ${"Unrelated job-description text ".repeat(80)}Instacart`;
+  const searchApps: Application[] = [
+    makeApp("affirm-hidden", "Affirm", "Backend Engineer", "applied", new Date(2026, 8, 20), hiddenInstacartMetadata),
+    makeApp("instacart", "Instacart", "Backend Platform Engineer", "interview", new Date(2026, 8, 24), "Remote"),
+    makeApp("affirm-frontend", "Affirm", "Frontend Engineer", "interview", new Date(2026, 8, 22), "Toronto, ON"),
+  ];
+  const search = (searchQuery: string, statusFilter: ApplicationStatus | "all" = "all", companyFilter = "all", sortBy: SortOption = "newest") =>
+    filterAndSortApplications(searchApps, { searchQuery, statusFilter, companyFilter, sortBy });
+
+  const instacartResults = search("  iNsTaCaRt  ");
+  assert.equal(instacartResults.length, 1);
+  assert.equal(instacartResults[0].company, "Instacart");
+  assert.ok(!instacartResults.some((app) => app.company === "Affirm"), "Location-only metadata must not match keywords");
+
+  assert.equal(search("affirm").length, 2, "company search remains case-insensitive");
+  assert.equal(search("Backend").length, 2, "partial title matches remain supported");
+  assert.equal(search("   ").length, 3, "empty search still returns all records");
+
+  const combined = search("backend", "applied", "Affirm");
+  assert.equal(combined.length, 1);
+  assert.equal(combined[0].externalJobId, "affirm-hidden");
+
+  const newest = search("backend", "all", "all", "newest");
+  const oldest = search("backend", "all", "all", "oldest");
+  assert.equal(newest[0].company, "Instacart");
+  assert.equal(oldest[0].company, "Affirm");
+
+  const linkedLinkedIn: ApplicationDocument = {
+    ...searchApps[0],
+    documentId: "linked-li-document",
+    source: "linkedin",
+    externalJobId: "linked-li",
+    atsProvider: "greenhouse",
+    atsJobId: "greenhouse:affirm:123",
+  };
+  const linkedGreenhouse: ApplicationDocument = {
+    ...linkedLinkedIn,
+    documentId: "linked-greenhouse-document",
+    source: "greenhouse",
+    externalJobId: "123",
+    appliedAt: createMockTimestamp(new Date(2026, 8, 25)) as any,
+  };
+  const deduplicated = deduplicateVerifiedAtsApplications([linkedLinkedIn, linkedGreenhouse]);
+  assert.equal(deduplicated.length, 1, "verified ATS records remain deduplicated before filtering");
+  assert.equal(deduplicated[0].documentId, "linked-greenhouse-document", "deduplication must preserve the selected representative document identity");
+  assert.equal(
+    filterAndSortApplications(deduplicated, { searchQuery: "Instacart", statusFilter: "all", companyFilter: "all", sortBy: "newest" }).length,
+    0,
+    "deduplication must not make hidden Location metadata searchable"
+  );
+
+  console.log("✓ PASS: Requirement 2b: Keyword search excludes malformed Location metadata while preserving filters, sorting, and ATS deduplication");
 }
 
 // Requirement 3: Company Filter

@@ -6,11 +6,11 @@ import { FilterBar } from "./FilterBar";
 import { ApplicationTable } from "./ApplicationTable";
 import { DeleteConfirmModal } from "./DeleteConfirmModal";
 import { EmptyState } from "./EmptyState";
-import { Application, ApplicationStatus } from "../types/application";
+import { ApplicationDocument, ApplicationStatus } from "../types/application";
 import {
   subscribeToUserApplications,
-  updateApplicationStatus,
-  deleteApplication,
+  updateApplicationStatusByDocumentId,
+  deleteApplicationByDocumentId,
 } from "../services/applicationService";
 import { Briefcase, Loader2, AlertCircle } from "lucide-react";
 import {
@@ -149,17 +149,17 @@ export const DashboardApp: React.FC = () => {
     };
   }, [currentUid, retryCounter]);
 
-  const handleStatusChange = async (app: Application, newStatus: ApplicationStatus) => {
+  const handleStatusChange = async (app: ApplicationDocument, newStatus: ApplicationStatus) => {
     if (!user) return;
     try {
-      await updateApplicationStatus(user.uid, app.source, app.externalJobId, newStatus);
+      await updateApplicationStatusByDocumentId(user.uid, app.documentId, newStatus);
     } catch (err: any) {
       console.error("[AppliedYet Dashboard] Status update error:", err);
       alert(sanitizeDashboardErrorMessage(err));
     }
   };
 
-  const handleDeleteConfirm = async (_app: Application) => {
+  const handleDeleteConfirm = async (_app: ApplicationDocument) => {
     if (!user) {
       setPendingDelete(null);
       return;
@@ -168,7 +168,7 @@ export const DashboardApp: React.FC = () => {
       const deleted = await deletePendingApplicationForUid(
         pendingDelete,
         currentUid,
-        deleteApplication
+        deleteApplicationByDocumentId
       );
       if (!deleted) {
         setPendingDelete(null);

@@ -24,8 +24,8 @@ export interface SummaryCounts {
  * association. When both representations exist, keep one dashboard row and
  * one statistics contribution while leaving both historical documents intact.
  */
-export function deduplicateVerifiedAtsApplications(applications: Application[]): Application[] {
-  const result: Application[] = [];
+export function deduplicateVerifiedAtsApplications<T extends Application>(applications: T[]): T[] {
+  const result: T[] = [];
   const byAtsJobId = new Map<string, number>();
   for (const app of applications) {
     const atsJobId = app.atsProvider === "greenhouse" && app.atsJobId ? app.atsJobId : null;
@@ -154,10 +154,10 @@ export function calculateSummaryCounts(applications: Application[]): SummaryCoun
  * - Company filter (all, or specific company name)
  * - Sort order (newest, oldest, company_asc)
  */
-export function filterAndSortApplications(
-  applications: Application[],
+export function filterAndSortApplications<T extends Application>(
+  applications: T[],
   filterState: DashboardFilterState
-): Application[] {
+): T[] {
   const normalizedQuery = (filterState.searchQuery || "").trim().toLowerCase();
   const normalizedStatus = filterState.statusFilter;
   const normalizedCompany = (filterState.companyFilter || "all").trim();
@@ -166,6 +166,8 @@ export function filterAndSortApplications(
   const filtered = applications.filter((app) => {
     // Search filter (company or title)
     if (normalizedQuery.length > 0) {
+      // Deliberately search only the two fields named by the Dashboard input.
+      // Location and other metadata may contain stale or malformed page text.
       const companyMatch = (app.company || "").toLowerCase().includes(normalizedQuery);
       const titleMatch = (app.title || "").toLowerCase().includes(normalizedQuery);
       if (!companyMatch && !titleMatch) {

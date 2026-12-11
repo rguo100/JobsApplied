@@ -1,12 +1,12 @@
 import React, { useState } from "react";
-import { Application } from "../types/application";
+import { ApplicationDocument } from "../types/application";
 import { AlertTriangle, Trash2 } from "lucide-react";
 
 interface DeleteConfirmModalProps {
-  application: Application | null;
+  application: ApplicationDocument | null;
   isOpen: boolean;
   onCancel: () => void;
-  onConfirm: (app: Application) => Promise<void>;
+  onConfirm: (app: ApplicationDocument) => Promise<void>;
 }
 
 export const DeleteConfirmModal: React.FC<DeleteConfirmModalProps> = ({

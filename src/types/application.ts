@@ -34,6 +34,15 @@ export interface Application {
 }
 
 /**
+ * An application read from the user applications collection. `documentId` is
+ * Firestore snapshot metadata used only by the Dashboard; it is never stored
+ * in or written back to the application document.
+ */
+export interface ApplicationDocument extends Application {
+  readonly documentId: string;
+}
+
+/**
  * Structured application identity representing source and external job ID.
  */
 export interface ApplicationIdentity {

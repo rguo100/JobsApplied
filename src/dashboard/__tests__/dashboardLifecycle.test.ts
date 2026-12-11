@@ -1,5 +1,5 @@
 import { strict as assert } from "node:assert";
-import type { Application } from "../../types/application";
+import type { ApplicationDocument } from "../../types/application";
 import {
   createApplicationSubscriptionSession,
   DashboardDataState,
@@ -10,9 +10,10 @@ import {
   SubscribeToApplications,
 } from "../dashboardLifecycle";
 
-function application(externalJobId: string, company: string): Application {
-  const timestamp = { marker: externalJobId } as unknown as Application["createdAt"];
+function application(externalJobId: string, company: string): ApplicationDocument {
+  const timestamp = { marker: externalJobId } as unknown as ApplicationDocument["createdAt"];
   return {
+    documentId: `doc_${externalJobId}`,
     source: "linkedin",
     externalJobId,
     company,
@@ -27,7 +28,7 @@ function application(externalJobId: string, company: string): Application {
 }
 
 type SubscriptionCallbacks = {
-  update: (applications: Application[]) => void;
+  update: (applications: ApplicationDocument[]) => void;
   error: (error: Error) => void;
 };
 
@@ -47,7 +48,7 @@ let state: DashboardDataState = {
   loading: true,
   error: null,
 };
-const receiveFor = (uid: string) => (applications: Application[]) => {
+const receiveFor = (uid: string) => (applications: ApplicationDocument[]) => {
   state = { ownerUid: uid, applications, loading: false, error: null };
 };
 const errorFor = (uid: string) => (error: Error) => {
@@ -105,9 +106,9 @@ assert.equal(getPendingDeleteForUid(pendingDelete, "A"), pendingDelete);
 assert.equal(getPendingDeleteForUid(pendingDelete, "B"), null);
 assert.equal(getPendingDeleteForUid(pendingDelete, null), null);
 
-const deleteCalls: Array<{ uid: string; source: string; externalJobId: string }> = [];
-const deleteApplication = async (uid: string, source: string, externalJobId: string) => {
-  deleteCalls.push({ uid, source, externalJobId });
+const deleteCalls: Array<{ uid: string; documentId: string }> = [];
+const deleteApplication = async (uid: string, documentId: string) => {
+  deleteCalls.push({ uid, documentId });
 };
 assert.equal(
   await deletePendingApplicationForUid(pendingDelete, "B", deleteApplication),
@@ -118,7 +119,7 @@ assert.equal(
   await deletePendingApplicationForUid(pendingDelete, "A", deleteApplication),
   true
 );
-assert.deepEqual(deleteCalls, [{ uid: "A", source: "linkedin", externalJobId: "X" }]);
+assert.deepEqual(deleteCalls, [{ uid: "A", documentId: "doc_X" }]);
 
 currentUid = null;
 assert.deepEqual(getDashboardDataForUid(state, currentUid).applications, []);

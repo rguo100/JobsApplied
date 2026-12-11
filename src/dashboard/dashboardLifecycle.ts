@@ -1,15 +1,15 @@
-import type { Application } from "../types/application";
+import type { ApplicationDocument } from "../types/application";
 
 export interface DashboardDataState {
   ownerUid: string | null;
-  applications: Application[];
+  applications: ApplicationDocument[];
   loading: boolean;
   error: string | null;
 }
 
 export interface PendingDelete {
   uid: string;
-  application: Application;
+  application: ApplicationDocument;
 }
 
 export interface ApplicationSubscriptionSession {
@@ -18,7 +18,7 @@ export interface ApplicationSubscriptionSession {
 
 export type SubscribeToApplications = (
   uid: string,
-  onUpdate: (applications: Application[]) => void,
+  onUpdate: (applications: ApplicationDocument[]) => void,
   onError: (error: Error) => void
 ) => () => void;
 
@@ -38,7 +38,7 @@ export function getDashboardDataForUid(
 export function createApplicationSubscriptionSession(
   uid: string,
   subscribe: SubscribeToApplications,
-  onUpdate: (applications: Application[]) => void,
+  onUpdate: (applications: ApplicationDocument[]) => void,
   onError: (error: Error) => void
 ): ApplicationSubscriptionSession {
   let disposed = false;
@@ -71,12 +71,11 @@ export function getPendingDeleteForUid(
 export async function deletePendingApplicationForUid(
   pendingDelete: PendingDelete | null,
   currentUid: string | null,
-  deleteApplication: (uid: string, source: string, externalJobId: string) => Promise<void>
+  deleteApplication: (uid: string, documentId: string) => Promise<void>
 ): Promise<boolean> {
   const ownedPendingDelete = getPendingDeleteForUid(pendingDelete, currentUid);
   if (!ownedPendingDelete || !currentUid) return false;
 
-  const { source, externalJobId } = ownedPendingDelete.application;
-  await deleteApplication(currentUid, source, externalJobId);
+  await deleteApplication(currentUid, ownedPendingDelete.application.documentId);
   return true;
 }

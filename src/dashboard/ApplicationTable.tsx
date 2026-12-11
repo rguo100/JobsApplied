@@ -1,13 +1,13 @@
 import React from "react";
-import { Application, ApplicationStatus } from "../types/application";
+import { ApplicationDocument, ApplicationStatus } from "../types/application";
 import { StatusBadge } from "./StatusBadge";
 import { formatApplicationDate } from "./utils/formatApplicationDate";
 import { ExternalLink, Trash2 } from "lucide-react";
 
 interface ApplicationTableProps {
-  applications: Application[];
-  onStatusChange: (app: Application, newStatus: ApplicationStatus) => Promise<void>;
-  onRequestDelete: (app: Application) => void;
+  applications: ApplicationDocument[];
+  onStatusChange: (app: ApplicationDocument, newStatus: ApplicationStatus) => Promise<void>;
+  onRequestDelete: (app: ApplicationDocument) => void;
 }
 
 function formatSource(source?: string): string {
@@ -23,8 +23,19 @@ export const ApplicationTable: React.FC<ApplicationTableProps> = ({
 }) => {
   return (
     <div className="bg-white rounded-xl border border-gray-200 shadow-xs overflow-hidden">
-      <div className="overflow-x-auto">
-        <table className="min-w-full divide-y divide-gray-200 text-left text-sm">
+      <div className="max-w-full overflow-x-auto overscroll-x-contain">
+        <table className="w-full min-w-[960px] table-fixed divide-y divide-gray-200 text-left text-sm">
+          <colgroup>
+            {/* Fixed widths protect the table from malformed free-text metadata.
+                Status and action controls receive the space they require; the
+                Company truncates and Job Title wraps within their assigned widths. */}
+            <col className="w-[7.5rem]" />
+            <col className="w-[16rem]" />
+            <col className="w-[12.5rem]" />
+            <col className="w-[6.5rem]" />
+            <col className="w-[5.5rem]" />
+            <col className="w-[11.5rem]" />
+          </colgroup>
           <thead className="bg-gray-50 text-gray-500 font-medium text-xs uppercase tracking-wider">
             <tr>
               <th scope="col" className="px-6 py-3.5">
@@ -32,9 +43,6 @@ export const ApplicationTable: React.FC<ApplicationTableProps> = ({
               </th>
               <th scope="col" className="px-6 py-3.5">
                 Job Title
-              </th>
-              <th scope="col" className="px-6 py-3.5">
-                Location
               </th>
               <th scope="col" className="px-6 py-3.5">
                 Status
@@ -52,31 +60,30 @@ export const ApplicationTable: React.FC<ApplicationTableProps> = ({
           </thead>
           <tbody className="divide-y divide-gray-200 bg-white">
             {applications.map((app) => {
-              const rowKey = `${app.source}_${app.externalJobId}`;
               const formattedDate = formatApplicationDate(app.appliedAt);
 
               return (
                 <tr
-                  key={rowKey}
+                  key={app.documentId}
                   className="hover:bg-gray-50/80 transition-colors"
                 >
                   {/* Company */}
-                  <td className="px-6 py-4 font-semibold text-gray-900 whitespace-nowrap">
+                  <td
+                    className="px-4 py-4 align-middle font-semibold text-gray-900 truncate"
+                    title={app.company || undefined}
+                  >
                     {app.company || "—"}
                   </td>
 
                   {/* Job Title */}
-                  <td className="px-6 py-4 text-gray-800 font-medium">
+                  <td
+                    className="px-4 py-4 align-middle text-gray-800 font-medium whitespace-normal break-words"
+                  >
                     {app.title || "—"}
                   </td>
 
-                  {/* Location */}
-                  <td className="px-6 py-4 text-gray-500 whitespace-nowrap">
-                    {app.location || "—"}
-                  </td>
-
                   {/* Status */}
-                  <td className="px-6 py-4 whitespace-nowrap">
+                  <td className="px-4 py-4 align-middle whitespace-nowrap">
                     <StatusBadge
                       status={app.status}
                       onStatusChange={(newStatus) => onStatusChange(app, newStatus)}
@@ -84,19 +91,19 @@ export const ApplicationTable: React.FC<ApplicationTableProps> = ({
                   </td>
 
                   {/* Applied Date */}
-                  <td className="px-6 py-4 text-gray-500 whitespace-nowrap">
+                  <td className="px-4 py-4 align-middle text-gray-500 whitespace-nowrap">
                     {formattedDate}
                   </td>
 
                   {/* Source */}
-                  <td className="px-6 py-4 text-gray-500 whitespace-nowrap">
+                  <td className="px-4 py-4 align-middle text-gray-500 whitespace-nowrap">
                     <span className="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-gray-100 text-gray-700">
                       {formatSource(app.source)}
                     </span>
                   </td>
 
                   {/* Actions */}
-                  <td className="px-6 py-4 whitespace-nowrap text-right space-x-2">
+                  <td className="px-3 py-4 align-middle whitespace-nowrap text-right space-x-2">
                     {app.url ? (
                       <a
                         href={app.url}

@@ -12,7 +12,7 @@ import {
 } from "firebase/firestore";
 import { isFirebaseConfigured } from "../firebase/appConfig";
 import { db } from "../firebase/firestore";
-import { Application, ApplicationStatus, getApplicationDocId } from "../types/application";
+import { Application, ApplicationDocument, ApplicationStatus, getApplicationDocId } from "../types/application";
 import type { Job } from "../types/job";
 import { createApplicationStatusUpdate } from "./applicationStatusUpdate";
 import { createApplicationSavePayload } from "./applicationSavePayload";
@@ -73,6 +73,16 @@ export function getApplicationDocRef(uid: string, source: string, externalJobId:
   }
   const applicationId = getApplicationDocId(source, externalJobId);
   return doc(db, "users", uid, "applications", applicationId);
+}
+
+function getApplicationDocumentIdRef(uid: string, documentId: string) {
+  if (!db) {
+    throw new Error("Firestore is not initialized. Please verify your Firebase configuration.");
+  }
+  if (!uid || !documentId) {
+    throw new Error("User ID and application document ID are required to access applications.");
+  }
+  return doc(db, "users", uid, "applications", documentId);
 }
 
 /**
@@ -299,6 +309,24 @@ export async function updateApplicationStatus(
   }
 }
 
+/** Updates a Dashboard-selected application by its authoritative Firestore ID. */
+export async function updateApplicationStatusByDocumentId(
+  uid: string,
+  documentId: string,
+  status: ApplicationStatus
+): Promise<void> {
+  if (!isFirebaseConfigured() || !db || !uid) {
+    throw new Error("Firebase is not configured or user is unauthenticated.");
+  }
+
+  const docRef = getApplicationDocumentIdRef(uid, documentId);
+  const updates: WithFieldValue<Partial<Application>> = createApplicationStatusUpdate(
+    status,
+    serverTimestamp()
+  );
+  await updateDoc(docRef, updates as Record<string, unknown>);
+}
+
 /**
  * Deletes an application record from users/{uid}/applications/{applicationId}.
  * Used for the Undo workflow.
@@ -321,13 +349,25 @@ export async function deleteApplication(
   }
 }
 
+/** Deletes a Dashboard-selected application by its authoritative Firestore ID. */
+export async function deleteApplicationByDocumentId(
+  uid: string,
+  documentId: string
+): Promise<void> {
+  if (!isFirebaseConfigured() || !db || !uid) {
+    throw new Error("Firebase is not configured or user is unauthenticated.");
+  }
+
+  await deleteDoc(getApplicationDocumentIdRef(uid, documentId));
+}
+
 /**
  * Subscribes to real-time updates for all applications of a given user.
  * Returns an unsubscribe function.
  */
 export function subscribeToUserApplications(
   uid: string,
-  onUpdate: (applications: Application[]) => void,
+  onUpdate: (applications: ApplicationDocument[]) => void,
   onError?: (error: Error) => void
 ): () => void {
   if (!isFirebaseConfigured() || !db || !uid) {
@@ -341,9 +381,12 @@ export function subscribeToUserApplications(
     const unsubscribe = onSnapshot(
       colRef,
       (snapshot) => {
-        const applications: Application[] = [];
+        const applications: ApplicationDocument[] = [];
         snapshot.forEach((docSnap) => {
-          applications.push(docSnap.data() as Application);
+          applications.push({
+            ...(docSnap.data() as Application),
+            documentId: docSnap.id,
+          });
         });
 
         // Deterministic sort: latest appliedAt or createdAt first
