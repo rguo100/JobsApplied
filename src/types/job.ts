@@ -17,7 +17,7 @@ export interface MutationIdentity {
 
 export type ExtensionMessage =
   | { type: "GET_CURRENT_JOB" }
-  | { type: "CURRENT_JOB_RESPONSE"; job: Job | null }
+  | { type: "CURRENT_JOB_RESPONSE"; job: Job | null; dryRun?: boolean }
   | { type: "GET_GREENHOUSE_JOB" }
   | { type: "GREENHOUSE_JOB_RESPONSE"; job: Job | null }
   | { type: "JOB_UPDATED"; job: Job | null }

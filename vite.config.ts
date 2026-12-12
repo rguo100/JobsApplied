@@ -30,7 +30,7 @@ const classicContentScriptsPlugin = () => ({
   },
 });
 
-export default defineConfig(() => {
+export default defineConfig(({ mode }) => {
   return {
     base: './',
     plugins: [react(), tailwindcss(), classicContentScriptsPlugin()],
@@ -39,10 +39,14 @@ export default defineConfig(() => {
         '@': path.resolve(__dirname, '.'),
       },
     },
+    define: {
+      __APPLIEDYET_HISTORICAL_POC__: JSON.stringify(mode === 'backfill-poc'),
+    },
     build: {
       rollupOptions: {
         input: {
           main: path.resolve(__dirname, 'index.html'),
+          'backfill-poc': path.resolve(__dirname, 'backfill-poc.html'),
           background: path.resolve(__dirname, 'src/background/background.ts'),
         },
         output: {

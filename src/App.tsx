@@ -60,6 +60,7 @@ function PopupContent() {
   const [applicationError, setApplicationError] = useState<string | null>(null);
   const [isMutating, setIsMutating] = useState<boolean>(false);
   const [canMutateResolved, setCanMutateResolved] = useState<boolean>(true);
+  const [isDryRunTab, setIsDryRunTab] = useState<boolean>(false);
 
   // Tracks the active job ID for SPA safety and stale-response rejection
   const currentActiveJobIdRef = useRef<string | null>(null);
@@ -144,6 +145,7 @@ function PopupContent() {
                   return;
                 }
                 if (response && response.type === "CURRENT_JOB_RESPONSE") {
+                  setIsDryRunTab(response.dryRun === true);
                   setJob(response.job || null);
                 } else {
                   setJob(null);
@@ -252,6 +254,7 @@ function PopupContent() {
 
   // Core Action: Mark as Applied
   const handleMarkAsApplied = async () => {
+    if (isDryRunTab) { setApplicationError("Historical backfill PoC tab is read-only."); return; }
     if (!user) {
       setApplicationError("Please sign in with Google to track applications.");
       return;
@@ -296,6 +299,7 @@ function PopupContent() {
   };
 
   const handleSaveInProgress = async () => {
+    if (isDryRunTab) { setApplicationError("Historical backfill PoC tab is read-only."); return; }
     if (!user) {
       setApplicationError("Please sign in with Google to track applications.");
       return;
@@ -350,6 +354,7 @@ function PopupContent() {
 
   // Core Action: Undo (Delete application record)
   const handleUndo = async () => {
+    if (isDryRunTab) { setApplicationError("Historical backfill PoC tab is read-only."); return; }
     if (!user) {
       setApplicationError("Please sign in with Google.");
       return;
@@ -534,7 +539,7 @@ function PopupContent() {
               applicationLoading={applicationLoading}
               applicationError={applicationError}
               isMutating={isMutating}
-              canMutate={canMutateResolved}
+              canMutate={canMutateResolved && !isDryRunTab}
               onMarkApplied={handleMarkAsApplied}
               onSaveInProgress={handleSaveInProgress}
               onUndo={handleUndo}

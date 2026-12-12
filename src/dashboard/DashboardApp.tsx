@@ -29,6 +29,11 @@ import {
   filterAndSortApplications,
   sanitizeDashboardErrorMessage,
 } from "./utils/dashboardFilter";
+import { HistoricalAtsPreview, HistoricalAtsClassification, previewHistoricalAtsBackfill } from "../services/historicalAtsBackfillPreview";
+import type { HistoricalAtsProbeRequest, HistoricalAtsProbeRun } from "../background/historicalAtsBackfillProbe";
+
+const SHOW_BACKFILL_PREVIEW = import.meta.env.DEV;
+const SHOW_BACKFILL_POC = __APPLIEDYET_HISTORICAL_POC__ && typeof chrome !== "undefined" && location.pathname.endsWith("backfill-poc.html");
 
 export const DashboardApp: React.FC = () => {
   const {
@@ -49,6 +54,13 @@ export const DashboardApp: React.FC = () => {
   const [isSigningIn, setIsSigningIn] = useState<boolean>(false);
   const [pendingDelete, setPendingDelete] = useState<PendingDelete | null>(null);
   const [retryCounter, setRetryCounter] = useState<number>(0);
+  const [backfillPreview, setBackfillPreview] = useState<HistoricalAtsPreview | null>(null);
+  const [backfillLoading, setBackfillLoading] = useState(false);
+  const [backfillError, setBackfillError] = useState<string | null>(null);
+  const [backfillFilter, setBackfillFilter] = useState<HistoricalAtsClassification | "all">("all");
+  const [probeSelection, setProbeSelection] = useState<string[]>([]);
+  const [probeRun, setProbeRun] = useState<HistoricalAtsProbeRun | null>(null);
+  const [probeError, setProbeError] = useState<string | null>(null);
 
   // Day 6 Search, Filter, and Sort states
   const [searchQuery, setSearchQuery] = useState<string>("");
@@ -191,6 +203,51 @@ export const DashboardApp: React.FC = () => {
       setIsSigningIn(false);
     }
   };
+  const runBackfillPreview = async () => {
+    if (!user || backfillLoading) return;
+    setBackfillLoading(true); setBackfillError(null);
+    try { setBackfillPreview(await previewHistoricalAtsBackfill(user.uid)); }
+    catch (error) { setBackfillError(error instanceof Error ? error.message : "Preview failed."); }
+    finally { setBackfillLoading(false); }
+  };
+  const probeMessage = <T,>(message: object): Promise<T> => new Promise((resolve, reject) => {
+    if (typeof chrome === "undefined" || !chrome.runtime?.sendMessage) return reject(new Error("Open the extension's backfill-poc.html page in a development build."));
+    chrome.runtime.sendMessage(message, (response: T) => {
+      if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message)); else resolve(response);
+    });
+  });
+  const selectedProbeItems = useMemo<HistoricalAtsProbeRequest[]>(() => (backfillPreview?.items || [])
+    .filter((item) => item.classification === "UNRESOLVED" && item.linkedInPostingId && probeSelection.includes(item.documentId))
+    .map((item) => ({ documentId: item.documentId, linkedInPostingId: item.linkedInPostingId!, company: item.company, title: item.title })), [backfillPreview, probeSelection]);
+  const startProbe = async () => {
+    if (!selectedProbeItems.length || selectedProbeItems.length > 5) return;
+    setProbeError(null);
+    try {
+      const response = await probeMessage<{ success: boolean; run?: HistoricalAtsProbeRun; error?: string }>({ type: "HISTORICAL_ATS_PROBE_START", items: selectedProbeItems });
+      if (!response.success || !response.run) throw new Error(response.error || "Could not start the dry run.");
+      setProbeRun(response.run);
+    } catch (error) { setProbeError(error instanceof Error ? error.message : "Could not start the dry run."); }
+  };
+  const stopProbe = async () => {
+    const response = await probeMessage<{ run?: HistoricalAtsProbeRun | null }>({ type: "HISTORICAL_ATS_PROBE_STOP" });
+    setProbeRun(response.run || null);
+  };
+  const copyProbeResults = async () => {
+    if (!probeRun) return;
+    await navigator.clipboard.writeText(JSON.stringify(probeRun.results.map((result) => ({
+      applicationDocumentId: result.documentId, company: result.company || null, title: result.title || null,
+      requestedLinkedInPostingId: result.linkedInPostingId, observedLinkedInPostingId: result.observedPostingId || null,
+      outcome: result.outcome, proposedCanonicalAtsId: result.proposedAtsJobId || null,
+      normalizedCanonicalAtsUrl: result.canonicalUrl || null, destinationSource: result.destinationSource || null, reason: result.reason, processingDurationMs: result.durationMs ?? null,
+    })), null, 2));
+  };
+  useEffect(() => {
+    if (!SHOW_BACKFILL_POC || !probeRun || probeRun.stopped || probeRun.activeIndex >= probeRun.requested.length) return;
+    const timer = window.setInterval(() => {
+      void probeMessage<{ run?: HistoricalAtsProbeRun | null }>({ type: "HISTORICAL_ATS_PROBE_STATUS" }).then((response) => setProbeRun(response.run || null)).catch(() => undefined);
+    }, 750);
+    return () => window.clearInterval(timer);
+  }, [probeRun]);
 
   // 1. Initial Auth Loading State
   if (authLoading) {
@@ -291,6 +348,12 @@ export const DashboardApp: React.FC = () => {
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8">
         {/* Top Summary Cards with all 5 counts */}
         <SummaryCards counts={summaryCounts} />
+
+        {(SHOW_BACKFILL_PREVIEW || SHOW_BACKFILL_POC) && <section className="mt-6 rounded-xl border border-violet-200 bg-white p-5 shadow-xs">
+          <div className="flex items-center justify-between gap-3"><div><h2 className="text-sm font-semibold text-slate-900">Historical ATS Identity Backfill</h2><p className="mt-1 text-xs text-slate-500">Development-only, read-only preview. No records are changed.</p></div><button type="button" disabled={backfillLoading} onClick={runBackfillPreview} className="rounded-lg bg-violet-600 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50">{backfillLoading ? "Previewing…" : "Preview Historical ATS Backfill"}</button></div>
+          {backfillError && <p className="mt-3 text-xs text-rose-700">{backfillError}</p>}
+          {backfillPreview && <div className="mt-4"><div className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-4">{Object.entries(backfillPreview.counts).map(([kind, count]) => <button key={kind} onClick={() => setBackfillFilter(kind as HistoricalAtsClassification)} className="rounded border border-slate-200 p-2 text-left"><span className="block text-slate-500">{kind}</span><strong>{count}</strong></button>)}</div><div className="mt-3 flex items-center gap-3 text-xs"><span>Total: {backfillPreview.totalApplications}</span><span>Recoverable: {backfillPreview.recoverableCount}</span><button onClick={() => setBackfillFilter("all")} className="text-violet-700">Show all</button></div>{SHOW_BACKFILL_POC && <div className="mt-4 rounded border border-amber-200 bg-amber-50 p-3 text-xs"><p className="font-semibold text-amber-900">Read-only browser-assisted PoC (maximum five)</p><p className="mt-1 text-amber-800">Select unresolved LinkedIn records. The dedicated tab is isolated from AppliedYet widgets, mutation controls, and ATS persistence.</p><div className="mt-2 flex gap-2"><button type="button" disabled={!selectedProbeItems.length || selectedProbeItems.length > 5 || Boolean(probeRun && !probeRun.stopped && probeRun.activeIndex < probeRun.requested.length)} onClick={startProbe} className="rounded bg-violet-600 px-3 py-2 font-semibold text-white disabled:opacity-50">Run selected ({selectedProbeItems.length}/5)</button>{probeRun && probeRun.activeIndex < probeRun.requested.length && !probeRun.stopped && <button type="button" onClick={() => void stopProbe()} className="rounded border border-rose-300 px-3 py-2 font-semibold text-rose-700">Stop</button>}{probeRun?.results.length ? <button type="button" onClick={() => void copyProbeResults()} className="rounded border border-slate-300 px-3 py-2 font-semibold text-slate-700">Copy Results</button> : null}</div>{probeError && <p className="mt-2 text-rose-700">{probeError}</p>}{probeRun?.results.length ? <div className="mt-3 max-h-64 overflow-auto"><table className="w-full text-left text-xs"><thead><tr><th>Application</th><th>Company / title</th><th>Requested / observed</th><th>Outcome</th><th>ATS evidence</th><th>Duration</th><th>Reason</th></tr></thead><tbody>{probeRun.results.map((result) => <tr key={result.documentId} className="border-t"><td>{result.documentId}</td><td>{result.company || "N/A"} · {result.title || "N/A"}</td><td>{result.linkedInPostingId} / {result.observedPostingId || "N/A"}</td><td>{result.outcome}</td><td>{result.proposedAtsJobId || "N/A"}<br />{result.canonicalUrl || "N/A"}</td><td>{result.durationMs === undefined ? "N/A" : `${result.durationMs} ms`}</td><td>{result.reason}</td></tr>)}</tbody></table></div> : null}</div>}<div className="mt-3 max-h-80 overflow-auto"><table className="w-full text-left text-xs"><thead><tr className="border-b"><th>{SHOW_BACKFILL_POC ? "Select" : "Document"}</th><th>Document</th><th>Company / title</th><th>Classification</th><th>Proposed ATS ID</th></tr></thead><tbody>{backfillPreview.items.filter((item) => backfillFilter === "all" || item.classification === backfillFilter).map((item) => <tr key={item.documentId} className="border-b"><td className="py-2">{SHOW_BACKFILL_POC && item.classification === "UNRESOLVED" && item.linkedInPostingId ? <input type="checkbox" checked={probeSelection.includes(item.documentId)} disabled={!probeSelection.includes(item.documentId) && probeSelection.length >= 5} onChange={() => setProbeSelection((current) => current.includes(item.documentId) ? current.filter((id) => id !== item.documentId) : [...current, item.documentId])} /> : null}</td><td className="py-2">{item.documentId}</td><td>{item.company} · {item.title}</td><td>{item.classification}</td><td>{item.proposedAtsJobId || "—"}</td></tr>)}</tbody></table></div></div>}
+        </section>}
 
         {/* Content Area */}
         {dataLoading ? (

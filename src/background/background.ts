@@ -36,8 +36,124 @@ import {
   removeExpiredSessions,
   resolveAssociation,
 } from "./discoverySession";
+import {
+  activeProbeRequest,
+  appendProbeResult,
+  HISTORICAL_ATS_PROBE_MAX_ITEMS,
+  HISTORICAL_ATS_PROBE_STORAGE_KEY,
+  HISTORICAL_ATS_PROBE_TTL_MS,
+  HistoricalAtsProbeRequest,
+  HistoricalAtsProbeResult,
+  HistoricalAtsProbeRun,
+  isValidProbeRequest,
+} from "./historicalAtsBackfillProbe";
 
 const DISCOVERY_STORAGE_KEY = "appliedyet.discoverySessions.v1";
+const HISTORICAL_ATS_PROBE_ISOLATED_TABS_KEY = "appliedyet.historicalAtsProbe.isolatedTabs.v1";
+
+async function isolatedProbeTabs(): Promise<number[]> {
+  const value = await chrome.storage.session.get(HISTORICAL_ATS_PROBE_ISOLATED_TABS_KEY);
+  return Array.isArray(value[HISTORICAL_ATS_PROBE_ISOLATED_TABS_KEY]) ? value[HISTORICAL_ATS_PROBE_ISOLATED_TABS_KEY].filter((id): id is number => typeof id === "number") : [];
+}
+async function setProbeTabIsolated(tabId: number): Promise<void> {
+  const tabs = await isolatedProbeTabs();
+  if (!tabs.includes(tabId)) await chrome.storage.session.set({ [HISTORICAL_ATS_PROBE_ISOLATED_TABS_KEY]: [...tabs, tabId] });
+}
+async function isProbeTabIsolated(tabId: number | undefined): Promise<boolean> { return tabId !== undefined && (await isolatedProbeTabs()).includes(tabId); }
+
+function probeRunId(): string { return typeof crypto.randomUUID === "function" ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`; }
+async function readStoredHistoricalProbe(): Promise<HistoricalAtsProbeRun | null> {
+  const stored = await chrome.storage.session.get(HISTORICAL_ATS_PROBE_STORAGE_KEY);
+  const run = stored[HISTORICAL_ATS_PROBE_STORAGE_KEY] as HistoricalAtsProbeRun | undefined;
+  if (!run || run.expiresAt <= Date.now()) return null;
+  return run;
+}
+async function readHistoricalProbe(): Promise<HistoricalAtsProbeRun | null> {
+  const run = await readStoredHistoricalProbe();
+  return run?.stopped ? null : run;
+}
+async function writeHistoricalProbe(run: HistoricalAtsProbeRun | null): Promise<void> {
+  if (!run) await chrome.storage.session.remove(HISTORICAL_ATS_PROBE_STORAGE_KEY);
+  else await chrome.storage.session.set({ [HISTORICAL_ATS_PROBE_STORAGE_KEY]: run });
+}
+function linkedInJobUrl(postingId: string): string { return `https://www.linkedin.com/jobs/view/${postingId}/`; }
+async function advanceHistoricalProbe(run: HistoricalAtsProbeRun): Promise<void> {
+  const next = activeProbeRequest(run);
+  if (!next) return;
+  const started = { ...run, activeStartedAt: Date.now() };
+  await writeHistoricalProbe(started);
+  await chrome.tabs.update(run.tabId, { url: linkedInJobUrl(next.linkedInPostingId) });
+}
+function isProbeExtensionPage(sender: chrome.runtime.MessageSender): boolean {
+  return Boolean(sender.url && sender.url.startsWith(chrome.runtime.getURL("backfill-poc.html")));
+}
+async function handleHistoricalProbeMessage(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown> {
+  if (!__APPLIEDYET_HISTORICAL_POC__) return { success: false, error: "Historical backfill PoC is disabled in this build." };
+  if (message.type === "HISTORICAL_ATS_PROBE_START") {
+    if (!isProbeExtensionPage(sender)) return { success: false, error: "Development-only runner is unavailable from this page." };
+    const requested = Array.isArray(message.items) ? message.items.filter(isValidProbeRequest) : [];
+    if (!requested.length || requested.length > HISTORICAL_ATS_PROBE_MAX_ITEMS || requested.length !== (message.items as unknown[]).length) return { success: false, error: "Select one to five distinct LinkedIn postings." };
+    if (new Set(requested.map((item) => item.documentId)).size !== requested.length || new Set(requested.map((item) => item.linkedInPostingId)).size !== requested.length) return { success: false, error: "Selections must be distinct." };
+    try { await requireAuthenticatedUid(); } catch (error) { return { success: false, error: error instanceof Error ? error.message : "Sign in through AppliedYet first." }; }
+    // Do not load any LinkedIn URL until the dry-run state is durable. This
+    // prevents a content-script initialization race with normal persistence.
+    const tab = await chrome.tabs.create({ url: "about:blank", active: true });
+    if (tab.id === undefined) return { success: false, error: "Chrome did not create the dedicated LinkedIn tab." };
+    const run: HistoricalAtsProbeRun = { runId: probeRunId(), tabId: tab.id, requested, results: [], activeIndex: 0, expiresAt: Date.now() + HISTORICAL_ATS_PROBE_TTL_MS };
+    // Persist isolation before moving the tab to a selected posting. A newly
+    // injected content script must see this record before normal discovery.
+    await setProbeTabIsolated(tab.id);
+    await writeHistoricalProbe(run);
+    await advanceHistoricalProbe(run);
+    return { success: true, run };
+  }
+  if (message.type === "HISTORICAL_ATS_PROBE_STOP") {
+    if (!isProbeExtensionPage(sender)) return { success: false };
+    const run = await readHistoricalProbe();
+    if (!run) return { success: true, run: null };
+    const active = activeProbeRequest(run);
+    const stopped = active ? appendProbeResult(run, { ...active, outcome: "CANCELLED", reason: "Stopped by the user." }) : run;
+    await writeHistoricalProbe({ ...stopped, stopped: true });
+    return { success: true, run: { ...stopped, stopped: true } };
+  }
+  if (message.type === "HISTORICAL_ATS_PROBE_STATUS") {
+    if (!isProbeExtensionPage(sender)) return { success: false };
+    return { success: true, run: await readHistoricalProbe() };
+  }
+  if (message.type === "HISTORICAL_ATS_PROBE_MODE") {
+    const stored = await readStoredHistoricalProbe();
+    const active = stored && sender.tab?.id === stored.tabId ? activeProbeRequest(stored) : null;
+    // A stopped run remains an inert dry-run tab until its short TTL expires;
+    // reloading it must never revive normal pre-navigation persistence.
+    const isolated = await isProbeTabIsolated(sender.tab?.id);
+    return { dryRun: isolated, runId: stored?.runId, requestedPostingId: isolated ? active?.linkedInPostingId : undefined, documentId: isolated ? active?.documentId : undefined };
+  }
+  if (message.type === "HISTORICAL_ATS_PROBE_EVIDENCE") {
+    const run = await readHistoricalProbe();
+    const active = run && sender.tab?.id === run.tabId ? activeProbeRequest(run) : null;
+    if (!run || !active || message.runId !== run.runId || message.documentId !== active.documentId || message.linkedInPostingId !== active.linkedInPostingId) return { accepted: false };
+    const result: HistoricalAtsProbeResult = {
+      ...active,
+      observedPostingId: typeof message.observedPostingId === "string" ? message.observedPostingId : undefined,
+      proposedAtsJobId: typeof message.proposedAtsJobId === "string" ? message.proposedAtsJobId : undefined,
+      canonicalUrl: typeof message.canonicalUrl === "string" ? message.canonicalUrl : undefined,
+      destinationSource: message.destinationSource === "NATIVE_APPLY" || message.destinationSource === "NATIVE_APPLIED_COMPANY_SITE" || message.destinationSource === "BOTH" ? message.destinationSource : undefined,
+      outcome: message.outcome as HistoricalAtsProbeResult["outcome"],
+      reason: typeof message.reason === "string" ? message.reason : "No reason supplied.",
+      durationMs: typeof message.durationMs === "number" ? message.durationMs : undefined,
+    };
+    const updated = appendProbeResult(run, result);
+    if (updated === run) return { accepted: false };
+    // Access challenges are terminal for the full run. Do not retry, skip,
+    // or navigate to another historical posting after one is observed.
+    const terminal = result.outcome === "ACCESS_RESTRICTED";
+    const finalized = terminal ? { ...updated, stopped: true } : updated;
+    await writeHistoricalProbe(finalized);
+    if (!terminal) await advanceHistoricalProbe(finalized);
+    return { accepted: true };
+  }
+  return null;
+}
 
 function diagnosticRequestId(message: unknown): string {
   if (message && typeof message === "object" && "requestId" in message && typeof message.requestId === "string") {
@@ -138,6 +254,9 @@ async function handleDiscoveryMessage(
   sender: chrome.runtime.MessageSender,
   requestId = diagnosticRequestId(message)
 ): Promise<GreenhouseAssociationResponse | GreenhouseProfileResponse | { success: boolean; outcome?: "persisted" | "rejected" | "failed" }> {
+  if (sender.tab?.id !== undefined && await isProbeTabIsolated(sender.tab.id) && (message.type === "LINKEDIN_APPLY_STARTED" || message.type === "LINKEDIN_ATS_DISCOVERED")) {
+    return { success: false, outcome: "rejected" };
+  }
   if (message.type === "GREENHOUSE_PROFILE_GET") {
     try {
       const uid = await requireAuthenticatedUid(requestId);
@@ -391,6 +510,12 @@ if (auth) {
 // they survive either page replacing its content script during navigation.
 if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
   chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
+    if (message && typeof message === "object" && "type" in message && String(message.type).startsWith("HISTORICAL_ATS_PROBE_")) {
+      handleHistoricalProbeMessage(message as Record<string, unknown>, sender)
+        .then(sendResponse)
+        .catch((error) => sendResponse({ success: false, error: error instanceof Error ? error.message : "Historical probe failed." }));
+      return true;
+    }
     if (
       !message ||
       typeof message !== "object" ||
@@ -434,6 +559,12 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
         logMessageStage(requestId, "response-delivered-after-error");
       });
     return true;
+  });
+}
+
+if (typeof chrome !== "undefined" && chrome.tabs?.onRemoved) {
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    void isolatedProbeTabs().then((tabs) => chrome.storage.session.set({ [HISTORICAL_ATS_PROBE_ISOLATED_TABS_KEY]: tabs.filter((id) => id !== tabId) }));
   });
 }
 
