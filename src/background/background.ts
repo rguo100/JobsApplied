@@ -13,7 +13,8 @@ import {
   invalidateSubscriptions,
   isCurrentSubscription,
 } from "./subscriptionGeneration";
-import { linkLinkedInPostingToAtsJob } from "../services/atsJobService";
+import { linkLinkedInPostingToAtsJob, persistVerifiedHistoricalLinkedInAssociation } from "../services/atsJobService";
+import { parseAtsJobId } from "../types/ats";
 import type { LinkedInApplyStartedMessage, LinkedInAtsDiscoveredMessage } from "../content/linkedinApplyDiscovery";
 import { detectGreenhouseJob } from "../content/greenhouse/greenhouseDetection";
 import type {
@@ -50,6 +51,25 @@ import {
 
 const DISCOVERY_STORAGE_KEY = "appliedyet.discoverySessions.v1";
 const HISTORICAL_ATS_PROBE_ISOLATED_TABS_KEY = "appliedyet.historicalAtsProbe.isolatedTabs.v1";
+const HISTORICAL_ATS_BACKFILL_CONFIRMATION_KEY = "appliedyet.historicalAtsBackfill.confirmation.v1";
+const HISTORICAL_ATS_PROBE_LEDGER_KEY = "appliedyet.historicalAtsProbe.ledger.v1";
+const HISTORICAL_ATS_BACKFILL_CONFIRMATION_TTL_MS = 2 * 60 * 1000;
+let historicalBackfillPersistenceInFlight = false;
+
+interface HistoricalAtsBackfillConfirmation {
+  confirmationId: string;
+  uid: string;
+  runId: string;
+  documentIds: string[];
+  expiresAt: number;
+}
+interface HistoricalAtsProbeLedger {
+  uid: string;
+  entries: Record<string, { outcome: HistoricalAtsProbeResult["outcome"]; updatedAt: number }>;
+}
+function logHistoricalBackfillStage(stage: string, details: Record<string, unknown> = {}): void {
+  console.info("[AppliedYet Historical Backfill]", { stage, ...details });
+}
 
 async function isolatedProbeTabs(): Promise<number[]> {
   const value = await chrome.storage.session.get(HISTORICAL_ATS_PROBE_ISOLATED_TABS_KEY);
@@ -70,11 +90,49 @@ async function readStoredHistoricalProbe(): Promise<HistoricalAtsProbeRun | null
 }
 async function readHistoricalProbe(): Promise<HistoricalAtsProbeRun | null> {
   const run = await readStoredHistoricalProbe();
-  return run?.stopped ? null : run;
+  return run?.lifecycle === "STOPPED" || run?.lifecycle === "BLOCKED" ? null : run;
 }
 async function writeHistoricalProbe(run: HistoricalAtsProbeRun | null): Promise<void> {
   if (!run) await chrome.storage.session.remove(HISTORICAL_ATS_PROBE_STORAGE_KEY);
   else await chrome.storage.session.set({ [HISTORICAL_ATS_PROBE_STORAGE_KEY]: run });
+}
+async function readHistoricalBackfillConfirmation(): Promise<HistoricalAtsBackfillConfirmation | null> {
+  const stored = await chrome.storage.session.get(HISTORICAL_ATS_BACKFILL_CONFIRMATION_KEY);
+  const confirmation = stored[HISTORICAL_ATS_BACKFILL_CONFIRMATION_KEY] as HistoricalAtsBackfillConfirmation | undefined;
+  if (!confirmation || confirmation.expiresAt <= Date.now()) return null;
+  return confirmation;
+}
+async function writeHistoricalBackfillConfirmation(confirmation: HistoricalAtsBackfillConfirmation | null): Promise<void> {
+  if (!confirmation) await chrome.storage.session.remove(HISTORICAL_ATS_BACKFILL_CONFIRMATION_KEY);
+  else await chrome.storage.session.set({ [HISTORICAL_ATS_BACKFILL_CONFIRMATION_KEY]: confirmation });
+}
+async function readHistoricalProbeLedger(uid: string): Promise<HistoricalAtsProbeLedger> {
+  const stored = await chrome.storage.local.get(HISTORICAL_ATS_PROBE_LEDGER_KEY);
+  const ledger = stored[HISTORICAL_ATS_PROBE_LEDGER_KEY] as HistoricalAtsProbeLedger | undefined;
+  return ledger?.uid === uid && ledger.entries && typeof ledger.entries === "object" ? ledger : { uid, entries: {} };
+}
+async function recordHistoricalProbeLedger(uid: string, result: HistoricalAtsProbeResult): Promise<void> {
+  // Verified evidence remains retryable until an explicitly confirmed write;
+  // the ledger is only for records that discovery cannot currently resolve.
+  if (result.outcome === "CANCELLED" || result.outcome === "VERIFIED_DESTINATION") return;
+  const ledger = await readHistoricalProbeLedger(uid);
+  await chrome.storage.local.set({ [HISTORICAL_ATS_PROBE_LEDGER_KEY]: { ...ledger, entries: { ...ledger.entries, [result.documentId]: { outcome: result.outcome, updatedAt: Date.now() } } } satisfies HistoricalAtsProbeLedger });
+}
+function verifiedHistoricalBackfillResults(run: HistoricalAtsProbeRun, documentIds: unknown): HistoricalAtsProbeResult[] | null {
+  if (!Array.isArray(documentIds) || !documentIds.length || documentIds.length > HISTORICAL_ATS_PROBE_MAX_ITEMS || documentIds.some((id) => typeof id !== "string")) return null;
+  const uniqueIds = [...new Set(documentIds as string[])];
+  if (uniqueIds.length !== documentIds.length || run.expiresAt <= Date.now() || ["RUNNING", "PAUSING", "STOPPED", "BLOCKED", "FAILED"].includes(run.lifecycle)) return null;
+  const selected = uniqueIds.map((documentId) => run.results.filter((result) => result.documentId === documentId));
+  if (selected.some((matches) => matches.length !== 1)) return null;
+  for (const [result] of selected) {
+    const request = run.requested.find((candidate) => candidate.documentId === result.documentId);
+    if (!request || request.linkedInPostingId !== result.linkedInPostingId || result.observedPostingId !== request.linkedInPostingId || result.outcome !== "VERIFIED_DESTINATION" || !result.proposedAtsJobId || !result.canonicalUrl || !result.destinationSource) return null;
+    try {
+      const identity = parseAtsJobId(result.proposedAtsJobId);
+      if (result.canonicalUrl !== `https://job-boards.greenhouse.io/${identity.boardToken}/jobs/${identity.jobId}`) return null;
+    } catch { return null; }
+  }
+  return selected.map(([result]) => result);
 }
 function linkedInJobUrl(postingId: string): string { return `https://www.linkedin.com/jobs/view/${postingId}/`; }
 async function advanceHistoricalProbe(run: HistoricalAtsProbeRun): Promise<void> {
@@ -91,15 +149,19 @@ async function handleHistoricalProbeMessage(message: Record<string, unknown>, se
   if (!__APPLIEDYET_HISTORICAL_POC__) return { success: false, error: "Historical backfill PoC is disabled in this build." };
   if (message.type === "HISTORICAL_ATS_PROBE_START") {
     if (!isProbeExtensionPage(sender)) return { success: false, error: "Development-only runner is unavailable from this page." };
-    const requested = Array.isArray(message.items) ? message.items.filter(isValidProbeRequest) : [];
-    if (!requested.length || requested.length > HISTORICAL_ATS_PROBE_MAX_ITEMS || requested.length !== (message.items as unknown[]).length) return { success: false, error: "Select one to five distinct LinkedIn postings." };
+    let requested = Array.isArray(message.items) ? message.items.filter(isValidProbeRequest) : [];
+    if (!requested.length || requested.length > HISTORICAL_ATS_PROBE_MAX_ITEMS || requested.length !== (message.items as unknown[]).length) return { success: false, error: `Select one to ${HISTORICAL_ATS_PROBE_MAX_ITEMS} distinct LinkedIn postings.` };
     if (new Set(requested.map((item) => item.documentId)).size !== requested.length || new Set(requested.map((item) => item.linkedInPostingId)).size !== requested.length) return { success: false, error: "Selections must be distinct." };
-    try { await requireAuthenticatedUid(); } catch (error) { return { success: false, error: error instanceof Error ? error.message : "Sign in through AppliedYet first." }; }
+    let uid: string;
+    try { uid = await requireAuthenticatedUid(); } catch (error) { return { success: false, error: error instanceof Error ? error.message : "Sign in through AppliedYet first." }; }
+    const ledger = await readHistoricalProbeLedger(uid);
+    requested = requested.filter((item) => ledger.entries[item.documentId]?.outcome === "VERIFIED_DESTINATION" || !ledger.entries[item.documentId]);
+    if (!requested.length) return { success: false, error: "Every selected record already has a saved discovery outcome." };
     // Do not load any LinkedIn URL until the dry-run state is durable. This
     // prevents a content-script initialization race with normal persistence.
     const tab = await chrome.tabs.create({ url: "about:blank", active: true });
     if (tab.id === undefined) return { success: false, error: "Chrome did not create the dedicated LinkedIn tab." };
-    const run: HistoricalAtsProbeRun = { runId: probeRunId(), tabId: tab.id, requested, results: [], activeIndex: 0, expiresAt: Date.now() + HISTORICAL_ATS_PROBE_TTL_MS };
+    const run: HistoricalAtsProbeRun = { runId: probeRunId(), tabId: tab.id, uid, requested, results: [], activeIndex: 0, expiresAt: Date.now() + HISTORICAL_ATS_PROBE_TTL_MS, lifecycle: "RUNNING" };
     // Persist isolation before moving the tab to a selected posting. A newly
     // injected content script must see this record before normal discovery.
     await setProbeTabIsolated(tab.id);
@@ -113,12 +175,91 @@ async function handleHistoricalProbeMessage(message: Record<string, unknown>, se
     if (!run) return { success: true, run: null };
     const active = activeProbeRequest(run);
     const stopped = active ? appendProbeResult(run, { ...active, outcome: "CANCELLED", reason: "Stopped by the user." }) : run;
-    await writeHistoricalProbe({ ...stopped, stopped: true });
-    return { success: true, run: { ...stopped, stopped: true } };
+    await writeHistoricalProbe({ ...stopped, lifecycle: "STOPPED" });
+    return { success: true, run: { ...stopped, lifecycle: "STOPPED" } };
+  }
+  if (message.type === "HISTORICAL_ATS_PROBE_PAUSE") {
+    if (!isProbeExtensionPage(sender)) return { success: false };
+    const run = await readHistoricalProbe(); if (!run) return { success: false };
+    const lifecycle = run.activeStartedAt ? "PAUSING" : "PAUSED";
+    const updated = { ...run, lifecycle } as HistoricalAtsProbeRun; await writeHistoricalProbe(updated); return { success: true, run: updated };
+  }
+  if (message.type === "HISTORICAL_ATS_PROBE_RESUME") {
+    if (!isProbeExtensionPage(sender)) return { success: false };
+    const run = await readStoredHistoricalProbe(); if (!run || run.lifecycle !== "PAUSED") return { success: false };
+    const uid = await requireAuthenticatedUid(); if (uid !== run.uid) return { success: false, error: "Account changed." };
+    const updated = { ...run, lifecycle: "RUNNING" as const }; await writeHistoricalProbe(updated); await advanceHistoricalProbe(updated); return { success: true, run: updated };
   }
   if (message.type === "HISTORICAL_ATS_PROBE_STATUS") {
     if (!isProbeExtensionPage(sender)) return { success: false };
     return { success: true, run: await readHistoricalProbe() };
+  }
+  if (message.type === "HISTORICAL_ATS_PROBE_LEDGER") {
+    if (!isProbeExtensionPage(sender)) return { success: false };
+    try {
+      const uid = await requireAuthenticatedUid();
+      return { success: true, documentIds: Object.entries((await readHistoricalProbeLedger(uid)).entries).filter(([, entry]) => entry.outcome !== "VERIFIED_DESTINATION").map(([documentId]) => documentId) };
+    } catch (error) { return { success: false, error: error instanceof Error ? error.message : "Sign in through AppliedYet first." }; }
+  }
+  if (message.type === "HISTORICAL_ATS_BACKFILL_PREPARE") {
+    logHistoricalBackfillStage("prepare-received");
+    if (!isProbeExtensionPage(sender) || typeof message.runId !== "string") { logHistoricalBackfillStage("prepare-rejected", { reason: "invalid-sender-or-run" }); return { success: false, error: "Development-only backfill is unavailable from this page." }; }
+    const run = await readStoredHistoricalProbe();
+    let uid: string;
+    try { uid = await requireAuthenticatedUid(); } catch (error) { logHistoricalBackfillStage("prepare-rejected", { reason: "authentication" }); return { success: false, error: error instanceof Error ? error.message : "Sign in through AppliedYet first." }; }
+    if (!run || run.runId !== message.runId || run.uid !== uid) { logHistoricalBackfillStage("prepare-rejected", { reason: "checkpoint-or-account" }); return { success: false, error: "The reviewed discovery evidence is no longer available for this account." }; }
+    const results = verifiedHistoricalBackfillResults(run, message.documentIds);
+    if (!results) { logHistoricalBackfillStage("prepare-rejected", { reason: "invalid-evidence" }); return { success: false, error: "Selected results are no longer verified, complete, or fresh." }; }
+    const confirmation: HistoricalAtsBackfillConfirmation = {
+      confirmationId: probeRunId(), uid, runId: run.runId, documentIds: results.map((result) => result.documentId), expiresAt: Date.now() + HISTORICAL_ATS_BACKFILL_CONFIRMATION_TTL_MS,
+    };
+    await writeHistoricalBackfillConfirmation(confirmation);
+    logHistoricalBackfillStage("prepare-accepted", { count: confirmation.documentIds.length });
+    return { success: true, confirmationId: confirmation.confirmationId, count: confirmation.documentIds.length };
+  }
+  if (message.type === "HISTORICAL_ATS_BACKFILL_CONFIRM") {
+    logHistoricalBackfillStage("confirm-received");
+    if (!isProbeExtensionPage(sender) || typeof message.runId !== "string" || typeof message.confirmationId !== "string" || historicalBackfillPersistenceInFlight) { logHistoricalBackfillStage("confirm-rejected", { reason: "invalid-request-or-in-flight" }); return { success: false, error: "Backfill persistence is unavailable or already in progress." }; }
+    const confirmation = await readHistoricalBackfillConfirmation();
+    let uid: string;
+    try { uid = await requireAuthenticatedUid(); } catch (error) { logHistoricalBackfillStage("confirm-rejected", { reason: "authentication" }); return { success: false, error: error instanceof Error ? error.message : "Sign in through AppliedYet first." }; }
+    if (!confirmation || confirmation.confirmationId !== message.confirmationId || confirmation.runId !== message.runId || confirmation.uid !== uid) { logHistoricalBackfillStage("confirm-rejected", { reason: "missing-or-mismatched-confirmation" }); return { success: false, error: "The explicit confirmation is missing, expired, or belongs to another account." }; }
+    // Consume the one-time confirmation before any asynchronous writes so a
+    // duplicate UI event cannot replay the reviewed selection.
+    await writeHistoricalBackfillConfirmation(null);
+    const run = await readStoredHistoricalProbe();
+    if (!run || run.runId !== confirmation.runId || run.uid !== uid) { logHistoricalBackfillStage("confirm-rejected", { reason: "checkpoint-or-account" }); return { success: false, error: "The reviewed discovery checkpoint has changed." }; }
+    const results = verifiedHistoricalBackfillResults(run, confirmation.documentIds);
+    if (!results) { logHistoricalBackfillStage("confirm-rejected", { reason: "invalid-evidence" }); return { success: false, error: "The reviewed evidence is stale or no longer valid." }; }
+    historicalBackfillPersistenceInFlight = true;
+    logHistoricalBackfillStage("persistence-started", { count: results.length });
+    try {
+      const persisted = [] as Array<{ documentId: string; outcome: string }>;
+      for (const result of results) {
+        const currentUid = await requireAuthenticatedUid();
+        if (currentUid !== uid) {
+          persisted.push({ documentId: result.documentId, outcome: "CANCELLED" });
+          continue;
+        }
+        const outcome = await persistVerifiedHistoricalLinkedInAssociation(uid, {
+          documentId: result.documentId,
+          linkedInPostingId: result.linkedInPostingId,
+          atsJobId: result.proposedAtsJobId!,
+          canonicalUrl: result.canonicalUrl!,
+          company: result.company,
+          title: result.title,
+        });
+        persisted.push({ documentId: result.documentId, outcome });
+      }
+      const outcomes = persisted.map((result) => result.outcome);
+      logHistoricalBackfillStage(outcomes.includes("FAILED") ? "persistence-failed" : "persistence-committed", { outcomes });
+      return { success: true, results: persisted };
+    } catch (error) {
+      logHistoricalBackfillStage("persistence-failed", { reason: "exception" });
+      return { success: false, error: error instanceof Error ? error.message : "Historical backfill persistence failed." };
+    } finally {
+      historicalBackfillPersistenceInFlight = false;
+    }
   }
   if (message.type === "HISTORICAL_ATS_PROBE_MODE") {
     const stored = await readStoredHistoricalProbe();
@@ -147,9 +288,10 @@ async function handleHistoricalProbeMessage(message: Record<string, unknown>, se
     // Access challenges are terminal for the full run. Do not retry, skip,
     // or navigate to another historical posting after one is observed.
     const terminal = result.outcome === "ACCESS_RESTRICTED";
-    const finalized = terminal ? { ...updated, stopped: true } : updated;
+    const finalized = terminal ? { ...updated, lifecycle: "BLOCKED" as const } : updated.lifecycle === "PAUSING" ? { ...updated, lifecycle: "PAUSED" as const } : updated.activeIndex >= updated.requested.length ? { ...updated, lifecycle: "COMPLETED" as const } : updated;
     await writeHistoricalProbe(finalized);
-    if (!terminal) await advanceHistoricalProbe(finalized);
+    await recordHistoricalProbeLedger(run.uid, result);
+    if (finalized.lifecycle === "RUNNING") await advanceHistoricalProbe(finalized);
     return { accepted: true };
   }
   return null;
@@ -510,10 +652,16 @@ if (auth) {
 // they survive either page replacing its content script during navigation.
 if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
   chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
-    if (message && typeof message === "object" && "type" in message && String(message.type).startsWith("HISTORICAL_ATS_PROBE_")) {
+    if (message && typeof message === "object" && "type" in message && (String(message.type).startsWith("HISTORICAL_ATS_PROBE_") || String(message.type).startsWith("HISTORICAL_ATS_BACKFILL_"))) {
       handleHistoricalProbeMessage(message as Record<string, unknown>, sender)
-        .then(sendResponse)
-        .catch((error) => sendResponse({ success: false, error: error instanceof Error ? error.message : "Historical probe failed." }));
+        .then((response) => {
+          sendResponse(response);
+          if (String(message.type).startsWith("HISTORICAL_ATS_BACKFILL_")) logHistoricalBackfillStage("response-sent", { type: String(message.type), success: Boolean(response && typeof response === "object" && "success" in response && response.success) });
+        })
+        .catch((error) => {
+          if (String(message.type).startsWith("HISTORICAL_ATS_BACKFILL_")) logHistoricalBackfillStage("response-sent", { type: String(message.type), success: false, reason: "handler-exception" });
+          sendResponse({ success: false, error: error instanceof Error ? error.message : "Historical probe failed." });
+        });
       return true;
     }
     if (

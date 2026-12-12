@@ -30,7 +30,7 @@ import {
   sanitizeDashboardErrorMessage,
 } from "./utils/dashboardFilter";
 import { HistoricalAtsPreview, HistoricalAtsClassification, previewHistoricalAtsBackfill } from "../services/historicalAtsBackfillPreview";
-import type { HistoricalAtsProbeRequest, HistoricalAtsProbeRun } from "../background/historicalAtsBackfillProbe";
+import { HISTORICAL_ATS_PROBE_MAX_ITEMS, type HistoricalAtsProbeRequest, type HistoricalAtsProbeRun } from "../background/historicalAtsBackfillProbe";
 
 const SHOW_BACKFILL_PREVIEW = import.meta.env.DEV;
 const SHOW_BACKFILL_POC = __APPLIEDYET_HISTORICAL_POC__ && typeof chrome !== "undefined" && location.pathname.endsWith("backfill-poc.html");
@@ -61,6 +61,10 @@ export const DashboardApp: React.FC = () => {
   const [probeSelection, setProbeSelection] = useState<string[]>([]);
   const [probeRun, setProbeRun] = useState<HistoricalAtsProbeRun | null>(null);
   const [probeError, setProbeError] = useState<string | null>(null);
+  const [processedProbeDocumentIds, setProcessedProbeDocumentIds] = useState<string[]>([]);
+  const [backfillPersistenceLoading, setBackfillPersistenceLoading] = useState(false);
+  const [backfillPersistenceError, setBackfillPersistenceError] = useState<string | null>(null);
+  const [backfillPersistenceResults, setBackfillPersistenceResults] = useState<Array<{ documentId: string; outcome: string }>>([]);
 
   // Day 6 Search, Filter, and Sort states
   const [searchQuery, setSearchQuery] = useState<string>("");
@@ -220,7 +224,7 @@ export const DashboardApp: React.FC = () => {
     .filter((item) => item.classification === "UNRESOLVED" && item.linkedInPostingId && probeSelection.includes(item.documentId))
     .map((item) => ({ documentId: item.documentId, linkedInPostingId: item.linkedInPostingId!, company: item.company, title: item.title })), [backfillPreview, probeSelection]);
   const startProbe = async () => {
-    if (!selectedProbeItems.length || selectedProbeItems.length > 5) return;
+    if (!selectedProbeItems.length || selectedProbeItems.length > HISTORICAL_ATS_PROBE_MAX_ITEMS) return;
     setProbeError(null);
     try {
       const response = await probeMessage<{ success: boolean; run?: HistoricalAtsProbeRun; error?: string }>({ type: "HISTORICAL_ATS_PROBE_START", items: selectedProbeItems });
@@ -232,6 +236,9 @@ export const DashboardApp: React.FC = () => {
     const response = await probeMessage<{ run?: HistoricalAtsProbeRun | null }>({ type: "HISTORICAL_ATS_PROBE_STOP" });
     setProbeRun(response.run || null);
   };
+  const pauseProbe = async () => { const response = await probeMessage<{ run?: HistoricalAtsProbeRun }>({ type: "HISTORICAL_ATS_PROBE_PAUSE" }); if (response.run) setProbeRun(response.run); };
+  const resumeProbe = async () => { const response = await probeMessage<{ run?: HistoricalAtsProbeRun; error?: string }>({ type: "HISTORICAL_ATS_PROBE_RESUME" }); if (response.run) setProbeRun(response.run); else setProbeError(response.error || "Could not resume."); };
+  const selectNextTen = () => setProbeSelection((backfillPreview?.items || []).filter((item) => item.classification === "UNRESOLVED" && item.linkedInPostingId && !processedProbeDocumentIds.includes(item.documentId)).slice(0, HISTORICAL_ATS_PROBE_MAX_ITEMS).map((item) => item.documentId));
   const copyProbeResults = async () => {
     if (!probeRun) return;
     await navigator.clipboard.writeText(JSON.stringify(probeRun.results.map((result) => ({
@@ -241,8 +248,64 @@ export const DashboardApp: React.FC = () => {
       normalizedCanonicalAtsUrl: result.canonicalUrl || null, destinationSource: result.destinationSource || null, reason: result.reason, processingDurationMs: result.durationMs ?? null,
     })), null, 2));
   };
+  const verifiedProbeResults = useMemo(() => (probeRun?.results || []).filter((result) =>
+    result.outcome === "VERIFIED_DESTINATION" && result.observedPostingId === result.linkedInPostingId && result.proposedAtsJobId && result.canonicalUrl && result.destinationSource
+  ), [probeRun]);
+  const persistVerifiedBackfill = async () => {
+    if (!probeRun || !verifiedProbeResults.length || verifiedProbeResults.length > HISTORICAL_ATS_PROBE_MAX_ITEMS || probeIsRunning || backfillPersistenceLoading) return;
+    setBackfillPersistenceError(null);
+    try {
+      const prepared = await probeMessage<{ success: boolean; confirmationId?: string; count?: number; error?: string }>({ type: "HISTORICAL_ATS_BACKFILL_PREPARE", runId: probeRun.runId, documentIds: verifiedProbeResults.map((result) => result.documentId) });
+      if (!prepared.success || !prepared.confirmationId || prepared.count !== verifiedProbeResults.length) throw new Error(prepared.error || "The reviewed discovery evidence could not be prepared for persistence.");
+      const confirmed = window.confirm(`Apply verified ATS backfill for ${prepared.count} historical application${prepared.count === 1 ? "" : "s"}? Existing application statuses, applied dates, and original documents will be preserved.`);
+      if (!confirmed) return;
+      setBackfillPersistenceLoading(true);
+      const response = await probeMessage<{ success: boolean; results?: Array<{ documentId: string; outcome: string }>; error?: string }>({ type: "HISTORICAL_ATS_BACKFILL_CONFIRM", runId: probeRun.runId, confirmationId: prepared.confirmationId });
+      if (!response.success || !response.results) throw new Error(response.error || "The approved backfill did not complete.");
+      setBackfillPersistenceResults(response.results);
+      await runBackfillPreview();
+    } catch (error) {
+      setBackfillPersistenceError(error instanceof Error ? error.message : "Could not apply verified backfill.");
+    } finally {
+      setBackfillPersistenceLoading(false);
+    }
+  };
+  const probeLifecycle = probeRun?.lifecycle ?? "IDLE";
+  const probeIsRunning = probeLifecycle === "RUNNING" || probeLifecycle === "PAUSING";
+  const probeCanStart = !probeIsRunning && probeLifecycle !== "PAUSED" && selectedProbeItems.length > 0 && selectedProbeItems.length <= HISTORICAL_ATS_PROBE_MAX_ITEMS;
+  const probeCanPause = probeLifecycle === "RUNNING";
+  const probeCanResume = probeLifecycle === "PAUSED";
+  const probeCanStop = probeIsRunning || probeLifecycle === "PAUSED";
+  const probeProgress = useMemo(() => {
+    const results = probeRun?.results || [];
+    const verified = results.filter((result) => result.outcome === "VERIFIED_DESTINATION").length;
+    const conflicts = results.filter((result) => result.outcome === "AMBIGUOUS_DESTINATION" || result.outcome === "IDENTITY_MISMATCH").length;
+    return {
+      total: probeRun?.requested.length || 0,
+      processed: results.length,
+      verified,
+      conflicts,
+      unresolved: results.length - verified - conflicts,
+      remaining: Math.max(0, (probeRun?.requested.length || 0) - results.length),
+      current: ["RUNNING", "PAUSING", "PAUSED"].includes(probeLifecycle) ? probeRun?.requested[probeRun.activeIndex] : undefined,
+    };
+  }, [probeIsRunning, probeRun]);
   useEffect(() => {
-    if (!SHOW_BACKFILL_POC || !probeRun || probeRun.stopped || probeRun.activeIndex >= probeRun.requested.length) return;
+    if (!SHOW_BACKFILL_POC) return;
+    void probeMessage<{ run?: HistoricalAtsProbeRun | null }>({ type: "HISTORICAL_ATS_PROBE_STATUS" })
+      .then((response) => setProbeRun(response.run || null))
+      .catch((error) => setProbeError(error instanceof Error ? error.message : "Could not restore the saved discovery run."));
+    void probeMessage<{ success: boolean; documentIds?: string[] }>({ type: "HISTORICAL_ATS_PROBE_LEDGER" })
+      .then((response) => setProcessedProbeDocumentIds(response.success && Array.isArray(response.documentIds) ? response.documentIds : []))
+      .catch(() => setProcessedProbeDocumentIds([]));
+  }, []);
+  useEffect(() => {
+    if (!probeRun) return;
+    const processed = probeRun.results.filter((result) => result.outcome !== "CANCELLED" && result.outcome !== "VERIFIED_DESTINATION").map((result) => result.documentId);
+    if (processed.length) setProcessedProbeDocumentIds((current) => [...new Set([...current, ...processed])]);
+  }, [probeRun]);
+  useEffect(() => {
+    if (!SHOW_BACKFILL_POC || !probeRun || ["STOPPED", "BLOCKED", "COMPLETED", "PAUSED"].includes(probeRun.lifecycle)) return;
     const timer = window.setInterval(() => {
       void probeMessage<{ run?: HistoricalAtsProbeRun | null }>({ type: "HISTORICAL_ATS_PROBE_STATUS" }).then((response) => setProbeRun(response.run || null)).catch(() => undefined);
     }, 750);
@@ -352,7 +415,33 @@ export const DashboardApp: React.FC = () => {
         {(SHOW_BACKFILL_PREVIEW || SHOW_BACKFILL_POC) && <section className="mt-6 rounded-xl border border-violet-200 bg-white p-5 shadow-xs">
           <div className="flex items-center justify-between gap-3"><div><h2 className="text-sm font-semibold text-slate-900">Historical ATS Identity Backfill</h2><p className="mt-1 text-xs text-slate-500">Development-only, read-only preview. No records are changed.</p></div><button type="button" disabled={backfillLoading} onClick={runBackfillPreview} className="rounded-lg bg-violet-600 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50">{backfillLoading ? "Previewing…" : "Preview Historical ATS Backfill"}</button></div>
           {backfillError && <p className="mt-3 text-xs text-rose-700">{backfillError}</p>}
-          {backfillPreview && <div className="mt-4"><div className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-4">{Object.entries(backfillPreview.counts).map(([kind, count]) => <button key={kind} onClick={() => setBackfillFilter(kind as HistoricalAtsClassification)} className="rounded border border-slate-200 p-2 text-left"><span className="block text-slate-500">{kind}</span><strong>{count}</strong></button>)}</div><div className="mt-3 flex items-center gap-3 text-xs"><span>Total: {backfillPreview.totalApplications}</span><span>Recoverable: {backfillPreview.recoverableCount}</span><button onClick={() => setBackfillFilter("all")} className="text-violet-700">Show all</button></div>{SHOW_BACKFILL_POC && <div className="mt-4 rounded border border-amber-200 bg-amber-50 p-3 text-xs"><p className="font-semibold text-amber-900">Read-only browser-assisted PoC (maximum five)</p><p className="mt-1 text-amber-800">Select unresolved LinkedIn records. The dedicated tab is isolated from AppliedYet widgets, mutation controls, and ATS persistence.</p><div className="mt-2 flex gap-2"><button type="button" disabled={!selectedProbeItems.length || selectedProbeItems.length > 5 || Boolean(probeRun && !probeRun.stopped && probeRun.activeIndex < probeRun.requested.length)} onClick={startProbe} className="rounded bg-violet-600 px-3 py-2 font-semibold text-white disabled:opacity-50">Run selected ({selectedProbeItems.length}/5)</button>{probeRun && probeRun.activeIndex < probeRun.requested.length && !probeRun.stopped && <button type="button" onClick={() => void stopProbe()} className="rounded border border-rose-300 px-3 py-2 font-semibold text-rose-700">Stop</button>}{probeRun?.results.length ? <button type="button" onClick={() => void copyProbeResults()} className="rounded border border-slate-300 px-3 py-2 font-semibold text-slate-700">Copy Results</button> : null}</div>{probeError && <p className="mt-2 text-rose-700">{probeError}</p>}{probeRun?.results.length ? <div className="mt-3 max-h-64 overflow-auto"><table className="w-full text-left text-xs"><thead><tr><th>Application</th><th>Company / title</th><th>Requested / observed</th><th>Outcome</th><th>ATS evidence</th><th>Duration</th><th>Reason</th></tr></thead><tbody>{probeRun.results.map((result) => <tr key={result.documentId} className="border-t"><td>{result.documentId}</td><td>{result.company || "N/A"} · {result.title || "N/A"}</td><td>{result.linkedInPostingId} / {result.observedPostingId || "N/A"}</td><td>{result.outcome}</td><td>{result.proposedAtsJobId || "N/A"}<br />{result.canonicalUrl || "N/A"}</td><td>{result.durationMs === undefined ? "N/A" : `${result.durationMs} ms`}</td><td>{result.reason}</td></tr>)}</tbody></table></div> : null}</div>}<div className="mt-3 max-h-80 overflow-auto"><table className="w-full text-left text-xs"><thead><tr className="border-b"><th>{SHOW_BACKFILL_POC ? "Select" : "Document"}</th><th>Document</th><th>Company / title</th><th>Classification</th><th>Proposed ATS ID</th></tr></thead><tbody>{backfillPreview.items.filter((item) => backfillFilter === "all" || item.classification === backfillFilter).map((item) => <tr key={item.documentId} className="border-b"><td className="py-2">{SHOW_BACKFILL_POC && item.classification === "UNRESOLVED" && item.linkedInPostingId ? <input type="checkbox" checked={probeSelection.includes(item.documentId)} disabled={!probeSelection.includes(item.documentId) && probeSelection.length >= 5} onChange={() => setProbeSelection((current) => current.includes(item.documentId) ? current.filter((id) => id !== item.documentId) : [...current, item.documentId])} /> : null}</td><td className="py-2">{item.documentId}</td><td>{item.company} · {item.title}</td><td>{item.classification}</td><td>{item.proposedAtsJobId || "—"}</td></tr>)}</tbody></table></div></div>}
+          {backfillPreview && <div className="mt-4">
+            <div className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-4">
+              {Object.entries(backfillPreview.counts).map(([kind, count]) => <button key={kind} onClick={() => setBackfillFilter(kind as HistoricalAtsClassification)} className="rounded border border-slate-200 p-2 text-left"><span className="block text-slate-500">{kind}</span><strong>{count}</strong></button>)}
+            </div>
+            <div className="mt-3 flex items-center gap-3 text-xs"><span>Total: {backfillPreview.totalApplications}</span><span>Recoverable: {backfillPreview.recoverableCount}</span><button onClick={() => setBackfillFilter("all")} className="text-violet-700">Show all</button></div>
+            {SHOW_BACKFILL_POC && <div className="mt-4 rounded border border-amber-200 bg-amber-50 p-3 text-xs">
+              <p className="font-semibold text-amber-900">Read-only browser-assisted discovery pilot (maximum {HISTORICAL_ATS_PROBE_MAX_ITEMS})</p>
+              <p className="mt-1 text-amber-800">Select unresolved LinkedIn records. The dedicated tab remains isolated from AppliedYet widgets, mutation controls, and ATS persistence.</p>
+              <div className="mt-2 flex flex-wrap gap-2">
+                <button type="button" disabled={probeIsRunning || probeLifecycle === "PAUSED"} onClick={selectNextTen} className="rounded border border-violet-300 px-3 py-2 font-semibold text-violet-700 disabled:opacity-50">Select Next {HISTORICAL_ATS_PROBE_MAX_ITEMS}</button>
+                <button type="button" disabled={!probeCanStart} onClick={() => void startProbe()} className="rounded bg-violet-600 px-3 py-2 font-semibold text-white disabled:opacity-50">Start selected ({selectedProbeItems.length}/{HISTORICAL_ATS_PROBE_MAX_ITEMS})</button>
+                <button type="button" disabled={!probeCanPause} onClick={() => void pauseProbe()} className="rounded border border-amber-300 px-3 py-2 font-semibold text-amber-800 disabled:opacity-50">Pause</button>
+                <button type="button" disabled={!probeCanResume} onClick={() => void resumeProbe()} className="rounded border border-emerald-300 px-3 py-2 font-semibold text-emerald-800 disabled:opacity-50">Resume</button>
+                <button type="button" disabled={!probeCanStop} onClick={() => void stopProbe()} className="rounded border border-rose-300 px-3 py-2 font-semibold text-rose-700 disabled:opacity-50">Stop</button>
+                {probeRun?.results.length ? <button type="button" onClick={() => void copyProbeResults()} className="rounded border border-slate-300 px-3 py-2 font-semibold text-slate-700">Copy Results</button> : null}
+              </div>
+              <div className="mt-3 grid grid-cols-2 gap-2 text-slate-700 sm:grid-cols-4">
+                <span>State: <strong>{probeLifecycle}</strong></span><span>Total: {probeProgress.total}</span><span>Processed: {probeProgress.processed}</span><span>Verified: {probeProgress.verified}</span><span>Unresolved: {probeProgress.unresolved}</span><span>Conflicts: {probeProgress.conflicts}</span><span>Remaining: {probeProgress.remaining}</span><span>Current: {probeProgress.current ? `${probeProgress.current.company || "N/A"} · ${probeProgress.current.title || probeProgress.current.linkedInPostingId}` : "N/A"}</span>
+              </div>
+              {probeError && <p className="mt-2 text-rose-700">{probeError}</p>}
+              {probeRun?.results.length ? <div className="mt-3 max-h-64 overflow-auto"><table className="w-full text-left text-xs"><thead><tr><th>Application</th><th>Company / title</th><th>Requested / observed</th><th>Outcome</th><th>ATS evidence</th><th>Source</th><th>Duration</th><th>Reason</th></tr></thead><tbody>{probeRun.results.map((result) => <tr key={result.documentId} className="border-t"><td>{result.documentId}</td><td>{result.company || "N/A"} · {result.title || "N/A"}</td><td>{result.linkedInPostingId} / {result.observedPostingId || "N/A"}</td><td>{result.outcome}</td><td>{result.proposedAtsJobId || "N/A"}<br />{result.canonicalUrl || "N/A"}</td><td>{result.destinationSource || "N/A"}</td><td>{result.durationMs === undefined ? "N/A" : `${result.durationMs} ms`}</td><td>{result.reason}</td></tr>)}</tbody></table></div> : null}
+              {verifiedProbeResults.length ? <div className="mt-3 rounded border border-violet-200 bg-violet-50 p-3 text-violet-950"><p>{verifiedProbeResults.length} verified association{verifiedProbeResults.length === 1 ? "" : "s"} from this run are eligible. Statuses, applied dates, and original application documents will be preserved.</p><button type="button" disabled={probeIsRunning || backfillPersistenceLoading} onClick={() => void persistVerifiedBackfill()} className="mt-2 rounded bg-violet-700 px-3 py-2 font-semibold text-white disabled:opacity-50">{backfillPersistenceLoading ? "Applying…" : `Apply Verified Backfill (${verifiedProbeResults.length})`}</button></div> : null}
+              {backfillPersistenceError && <p className="mt-2 text-rose-700">{backfillPersistenceError}</p>}
+              {backfillPersistenceResults.length ? <p className="mt-2 text-slate-700">Persistence results: {backfillPersistenceResults.map((result) => `${result.documentId}: ${result.outcome}`).join("; ")}</p> : null}
+            </div>}
+            <div className="mt-3 max-h-80 overflow-auto"><table className="w-full text-left text-xs"><thead><tr className="border-b"><th>{SHOW_BACKFILL_POC ? "Select" : "Document"}</th><th>Document</th><th>Company / title</th><th>Classification</th><th>Proposed ATS ID</th></tr></thead><tbody>{backfillPreview.items.filter((item) => backfillFilter === "all" || item.classification === backfillFilter).map((item) => <tr key={item.documentId} className="border-b"><td className="py-2">{SHOW_BACKFILL_POC && item.classification === "UNRESOLVED" && item.linkedInPostingId ? <input type="checkbox" checked={probeSelection.includes(item.documentId)} disabled={processedProbeDocumentIds.includes(item.documentId) || (!probeSelection.includes(item.documentId) && probeSelection.length >= HISTORICAL_ATS_PROBE_MAX_ITEMS)} onChange={() => setProbeSelection((current) => current.includes(item.documentId) ? current.filter((id) => id !== item.documentId) : [...current, item.documentId])} /> : null}</td><td className="py-2">{item.documentId}</td><td>{item.company} · {item.title}</td><td>{item.classification}</td><td>{item.proposedAtsJobId || "—"}</td></tr>)}</tbody></table></div>
+          </div>}
         </section>}
 
         {/* Content Area */}

@@ -11,6 +11,7 @@ import {
 } from "firebase/firestore/lite";
 import { isFirebaseConfigured } from "../firebase/appConfig";
 import { profileDb } from "../firebase/firestore";
+import type { Firestore } from "firebase/firestore/lite";
 import {
   AtsJob,
   getAtsJobDocumentId,
@@ -21,6 +22,8 @@ import { Application, ApplicationDocument, getApplicationDocId } from "../types/
 const MAX_REVERSE_ASSOCIATIONS = 25;
 const MAX_CONTEXT_LINKED_POSTINGS = 50;
 const MAX_CONTEXT_METADATA_MATCHES = 100;
+let repositoryTestContext: { firestore: Firestore } | null = null;
+export function setAtsJobRepositoryTestContext(context: { firestore: Firestore } | null): void { repositoryTestContext = context; }
 
 export type LinkedInAtsIdentityResolution =
   | { kind: "resolved"; identity: ReturnType<typeof parseAtsJobId>; atsJob: AtsJob }
@@ -54,6 +57,7 @@ export interface AtsJobUpsertInput {
 }
 
 function requireDb(uid: string) {
+  if (repositoryTestContext && uid) return repositoryTestContext.firestore;
   if (!isFirebaseConfigured() || !profileDb || !uid) {
     throw new Error("Firebase is not configured or user is unauthenticated.");
   }
@@ -330,4 +334,38 @@ export async function linkLinkedInPostingToAtsJob(
     // Do not create a LinkedIn application document just to store this link.
     if (postingSnapshot.exists()) transaction.update(postingRef, postingUpdate);
   });
+}
+
+export type HistoricalBackfillPersistenceOutcome = "PERSISTED" | "ALREADY_LINKED" | "CONFLICT" | "STALE_EVIDENCE" | "APPLICATION_NOT_FOUND" | "INVALID_EVIDENCE" | "FAILED";
+
+/** Explicit-write companion to the read-only historical probe. It accepts an
+ * exact document ID and revalidates it inside the Lite transaction; it never
+ * creates an application or submission attempt. */
+export async function persistVerifiedHistoricalLinkedInAssociation(uid: string, input: { documentId: string; linkedInPostingId: string; atsJobId: string; canonicalUrl: string; company?: string; title?: string }): Promise<HistoricalBackfillPersistenceOutcome> {
+  let identity: ReturnType<typeof parseAtsJobId>;
+  try {
+    identity = parseAtsJobId(input.atsJobId);
+    if (input.canonicalUrl !== `https://job-boards.greenhouse.io/${identity.boardToken}/jobs/${identity.jobId}`) return "INVALID_EVIDENCE";
+  } catch { return "INVALID_EVIDENCE"; }
+  const firestore = requireDb(uid);
+  const reverse = await resolveLinkedInPostingAtsIdentity(uid, input.linkedInPostingId);
+  if (reverse.kind === "conflict" || reverse.kind === "incomplete") return "CONFLICT";
+  if (reverse.kind === "resolved" && reverse.identity.canonicalId !== identity.canonicalId) return "CONFLICT";
+  const appRef = doc(firestore, "users", uid, "applications", input.documentId);
+  const atsRef = doc(firestore, "users", uid, "atsJobs", identity.documentId);
+  try {
+    return await runTransaction(firestore, async (transaction) => {
+      const [app, ats] = await Promise.all([transaction.get(appRef), transaction.get(atsRef)]);
+      if (!app.exists()) return "APPLICATION_NOT_FOUND" as const;
+      if (!isLinkedInApplicationForPosting(app.data(), input.linkedInPostingId)) return "STALE_EVIDENCE" as const;
+      const existingId = app.get("atsJobId");
+      if (existingId && existingId !== identity.canonicalId) return "CONFLICT" as const;
+      if (ats.exists() && !isCanonicalAtsJob(ats.data(), ats.id)) return "CONFLICT" as const;
+      const already = existingId === identity.canonicalId && ats.exists() && isCanonicalAtsJob(ats.data(), ats.id, input.linkedInPostingId);
+      if (already) return "ALREADY_LINKED" as const;
+      transaction.set(atsRef, createAtsJobUpsertPayload({ atsJobId: identity.canonicalId, canonicalUrl: input.canonicalUrl, company: input.company, title: input.title, linkedInPostingIds: [input.linkedInPostingId] }, ats.exists() ? ats.data() as AtsJob : null, serverTimestamp()));
+      transaction.update(appRef, { trackingVersion: 2, atsJobId: identity.canonicalId, atsProvider: identity.provider, atsUrl: input.canonicalUrl, atsDiscoveredAt: serverTimestamp(), updatedAt: serverTimestamp() });
+      return "PERSISTED" as const;
+    });
+  } catch { return "FAILED"; }
 }

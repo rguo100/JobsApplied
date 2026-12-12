@@ -19,6 +19,7 @@ export function assessProbePage(
   accessRestriction: boolean,
   nativeAppliedOnCompanySite: boolean,
   jobUnavailable: boolean,
+  nativeClosed: boolean,
 ): ProbePageAssessment | null {
   if (accessRestriction) {
     return { outcome: "ACCESS_RESTRICTED", observedPostingId: job?.externalJobId, reason: "LinkedIn displayed an access restriction." };
@@ -34,6 +35,7 @@ export function assessProbePage(
   if (destination.kind === "verified") return { outcome: "VERIFIED_DESTINATION", observedPostingId: job.externalJobId, proposedAtsJobId: destination.detection.identity.canonicalId, canonicalUrl: destination.detection.canonicalUrl, destinationSource: destination.source, reason: "Active posting and strict Greenhouse destination are stable." };
   if (destination.kind === "unsupported") return { outcome: "UNSUPPORTED_ATS", observedPostingId: job.externalJobId, reason: "An external Apply destination is present but is not a supported Greenhouse job." };
   if (destination.kind === "easy_apply") return { outcome: "EASY_APPLY", observedPostingId: job.externalJobId, reason: "This posting exposes LinkedIn Easy Apply, not an external Apply destination." };
+  if (destination.kind === "none" && nativeClosed) return { outcome: "JOB_CLOSED_NO_DESTINATION", observedPostingId: job.externalJobId, reason: "LinkedIn explicitly indicates that this posting is not currently accepting applications and exposes no external destination." };
   if (destination.kind === "none" && nativeAppliedOnCompanySite) return { outcome: "ALREADY_APPLIED_NO_DESTINATION", observedPostingId: job.externalJobId, reason: "LinkedIn explicitly indicates that this posting was applied to on the company site; no external destination is currently exposed." };
   return null;
 }

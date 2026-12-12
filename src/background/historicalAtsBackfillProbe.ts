@@ -5,12 +5,13 @@
  */
 export const HISTORICAL_ATS_PROBE_STORAGE_KEY = "appliedyet.historicalAtsProbe.v1";
 export const HISTORICAL_ATS_PROBE_TTL_MS = 5 * 60 * 1000;
-export const HISTORICAL_ATS_PROBE_MAX_ITEMS = 5;
+export const HISTORICAL_ATS_PROBE_MAX_ITEMS = 10;
+export type HistoricalAtsProbeLifecycle = "IDLE" | "RUNNING" | "PAUSING" | "PAUSED" | "COMPLETED" | "STOPPED" | "BLOCKED" | "FAILED";
 
 export type HistoricalAtsProbeOutcome =
   | "VERIFIED_DESTINATION" | "JOB_UNAVAILABLE" | "UNSUPPORTED_ATS" | "EASY_APPLY"
   | "NO_DESTINATION" | "IDENTITY_MISMATCH" | "AMBIGUOUS_DESTINATION" | "TIMEOUT"
-  | "ACCESS_RESTRICTED" | "ALREADY_APPLIED_NO_DESTINATION" | "ERROR" | "CANCELLED";
+  | "ACCESS_RESTRICTED" | "ALREADY_APPLIED_NO_DESTINATION" | "JOB_CLOSED_NO_DESTINATION" | "ERROR" | "CANCELLED";
 
 export interface HistoricalAtsProbeRequest {
   documentId: string;
@@ -37,6 +38,9 @@ export interface HistoricalAtsProbeRun {
   activeIndex: number;
   expiresAt: number;
   activeStartedAt?: number;
+  lifecycle: HistoricalAtsProbeLifecycle;
+  uid: string;
+  /** Legacy UI compatibility; lifecycle is authoritative. */
   stopped?: boolean;
 }
 
@@ -47,7 +51,7 @@ export function isValidProbeRequest(value: unknown): value is HistoricalAtsProbe
 }
 
 export function activeProbeRequest(run: HistoricalAtsProbeRun): HistoricalAtsProbeRequest | null {
-  return run.stopped || Date.now() >= run.expiresAt ? null : run.requested[run.activeIndex] || null;
+  return run.lifecycle !== "RUNNING" || Date.now() >= run.expiresAt ? null : run.requested[run.activeIndex] || null;
 }
 
 export function appendProbeResult(run: HistoricalAtsProbeRun, result: HistoricalAtsProbeResult): HistoricalAtsProbeRun {

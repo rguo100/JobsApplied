@@ -146,7 +146,7 @@ function reportDryRunProbe(assessment: ReturnType<typeof assessProbePage>): void
 function evaluateDryRunProbe(job: Job | null): void {
   if (!dryRunProbe || dryRunProbe.reported) return;
   const pane = getActiveDetailPane(document);
-  const assessment = assessProbePage(dryRunProbe.requestedPostingId, job, pane ? inspectLinkedInApplyDestination(pane) : { kind: "none" }, hasNativeAccessRestriction(document), hasNativeAppliedOnCompanySite(pane), hasNativeJobUnavailable(document));
+  const assessment = assessProbePage(dryRunProbe.requestedPostingId, job, pane ? inspectLinkedInApplyDestination(pane) : { kind: "none" }, hasNativeAccessRestriction(document), hasNativeAppliedOnCompanySite(pane), hasNativeJobUnavailable(document), hasNativeClosedPosting(pane));
   if (!assessment) return;
   // A terminal restriction/mismatch is safe immediately. A destination needs
   // the same active posting + destination in two render passes to reject SPA
@@ -179,6 +179,14 @@ export function hasNativeAppliedOnCompanySite(scope: Element | null): boolean {
 function hasNativeJobUnavailable(doc: Document): boolean {
   const main = doc.querySelector("main, [role='main']")?.textContent?.toLowerCase() || "";
   return /job (is )?no longer available|job has expired|this job is unavailable/.test(main);
+}
+
+function hasNativeClosedPosting(scope: Element | null): boolean {
+  // Scope to native application/status affordances, not the job description.
+  for (const node of scope?.querySelectorAll("[role='status'], [aria-label*='Application status' i], [data-test-id*='application' i]") || []) {
+    if (/not currently accepting applications/i.test(node.textContent || "")) return true;
+  }
+  return false;
 }
 
 // 1. Listen for requests from extension popup (Day 1 functionality preserved)
