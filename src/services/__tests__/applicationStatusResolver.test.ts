@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import type { ApplicationDocument, ApplicationStatus } from "../../types/application";
-import { createGreenhouseAtsIdentity } from "../../types/ats";
+import { createGreenhouseAtsIdentity, parseAtsJobId } from "../../types/ats";
 import { canTakeVisiblePostingAction, resolveCanonicalApplicationRecords } from "../applicationStatusResolver";
 
 const identity = createGreenhouseAtsIdentity("affirm", "8040753003");
@@ -48,6 +48,23 @@ if (sameStatus.kind === "canonical") {
   assert.equal(sameStatus.authoritativeDocumentId, undefined, "same status must not choose a mutation target or date");
 }
 
+// Production regression: three postings share one canonical Greenhouse job,
+// but the currently selected third posting has no application document.
+const productionIdentity = createGreenhouseAtsIdentity("affirm", "7785814003");
+const productionApplications = [
+  { ...record("linkedin_4449155906", "applied"), atsJobId: productionIdentity.canonicalId },
+  { ...record("linkedin_4449167417", "applied"), atsJobId: productionIdentity.canonicalId },
+];
+const productionResolution = resolveCanonicalApplicationRecords(productionIdentity, productionApplications);
+assert.equal(productionResolution.kind, "canonical");
+if (productionResolution.kind === "canonical") {
+  assert.equal(productionResolution.status, "applied");
+  assert.equal(productionResolution.applications.length, 2);
+  assert.equal(productionResolution.application, undefined, "multiple existing documents do not select an arbitrary mutation target");
+  assert.equal(productionResolution.appliedAt, undefined, "multiple records do not select an arbitrary applied date");
+  assert.equal(productionResolution.uniqueMutationTarget, false);
+}
+
 const conflicting = resolveCanonicalApplicationRecords(identity, [
   record("linkedin_4470021362", "interview"),
   record("linkedin_4470029105", "rejected"),
@@ -63,6 +80,9 @@ const malformed = resolveCanonicalApplicationRecords(identity, [
   { ...record("linkedin_4470021362", "applied"), status: "unknown" as ApplicationStatus },
 ]);
 assert.equal(malformed.kind, "incomplete");
+const ashbyIdentity = parseAtsJobId("ashby:baseten:fb886b59-fdc3-4315-a9b3-c49808bcd2ce");
+const ashbyResolved = resolveCanonicalApplicationRecords(ashbyIdentity, [{ ...record("linkedin_4499495346", "applied"), atsProvider: "ashby", atsJobId: ashbyIdentity.canonicalId }]);
+assert.equal(ashbyResolved.kind, "canonical", "canonical status inheritance is provider-neutral");
 
 assert.equal(canTakeVisiblePostingAction(empty), true, "confirmed empty lookup keeps original tracking controls");
 assert.equal(canTakeVisiblePostingAction({ kind: "unresolved", applications: [], uniqueMutationTarget: false }), true, "unresolved ATS identity must not block direct tracking");

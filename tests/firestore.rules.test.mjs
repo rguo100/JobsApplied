@@ -65,6 +65,30 @@ try {
 
   const invalidAtsRef = doc(userA, "users", "user-a", "atsJobs", "invalid");
   await assertFails(setDoc(invalidAtsRef, { ...atsData, atsJobId: "invalid" }));
+  const ashbyId = "ashby:baseten:fb886b59-fdc3-4315-a9b3-c49808bcd2ce";
+  const ashbyRef = doc(userA, "users", "user-a", "atsJobs", encodeURIComponent(ashbyId));
+  await assertSucceeds(setDoc(ashbyRef, {
+    ...atsData, atsJobId: ashbyId, provider: "ashby", boardToken: "baseten", jobId: "fb886b59-fdc3-4315-a9b3-c49808bcd2ce",
+    canonicalUrl: "https://jobs.ashbyhq.com/baseten/fb886b59-fdc3-4315-a9b3-c49808bcd2ce",
+  }));
+  await assertFails(setDoc(doc(userA, "users", "user-a", "atsJobs", "careerpuck%3Alyft%3A86935000002"), {
+    ...atsData, atsJobId: "careerpuck:lyft:86935000002", provider: "careerpuck", boardToken: "lyft", jobId: "86935000002",
+    canonicalUrl: "https://job-boards.greenhouse.io/lyft/jobs/86935000002",
+  }));
+  const stripeId = "career:stripe:8131144";
+  await assertSucceeds(setDoc(doc(userA, "users", "user-a", "atsJobs", encodeURIComponent(stripeId)), {
+    ...atsData, atsJobId: stripeId, provider: "career", boardToken: "stripe", jobId: "8131144",
+    canonicalUrl: "https://stripe.com/careers/listing/backend-engineer-link/8131144",
+  }));
+  await assertFails(setDoc(doc(userA, "users", "user-a", "atsJobs", encodeURIComponent(stripeId)), {
+    ...atsData, atsJobId: stripeId, provider: "career", boardToken: "stripe", jobId: "8131144",
+    canonicalUrl: "https://stripe.com/careers/listing/backend-engineer-link/9999999",
+  }));
+  const workdayId = "workday:unitytech-wd1-unity:jobreq-2616677";
+  await assertSucceeds(setDoc(doc(userA, "users", "user-a", "atsJobs", encodeURIComponent(workdayId)), {
+    ...atsData, atsJobId: workdayId, provider: "workday", boardToken: "unitytech-wd1-unity", jobId: "jobreq-2616677",
+    canonicalUrl: "https://unitytech.wd1.myworkdayjobs.com/Unity/job/Toronto-ON/Software-Engineer_JOBREQ-2616677",
+  }));
 
   const attemptRef = doc(userA, "users", "user-a", "submissionAttempts", "attempt-1");
   await assertSucceeds(setDoc(attemptRef, {
@@ -92,6 +116,19 @@ try {
     createdAt: now,
     updatedAt: now,
   }));
+  for (const nonGreenhouseAtsId of [
+    ashbyId,
+    "careerpuck:lyft:86935000002",
+    "lever:acme:fb886b59-fdc3-4315-a9b3-c49808bcd2ce",
+    "career:stripe:8131144",
+    "workday:unitytech-wd1-unity:jobreq-2616677",
+  ]) {
+    await assertFails(setDoc(doc(userA, "users", "user-a", "submissionAttempts", `non_greenhouse_${encodeURIComponent(nonGreenhouseAtsId)}`), {
+      attemptId: `non_greenhouse_${encodeURIComponent(nonGreenhouseAtsId)}`,
+      atsJobId: nonGreenhouseAtsId, linkedInPostingIds: [], status: "pending",
+      userConfirmedAt: null, submitClickedAt: null, verification: null, failureCode: null, createdAt: now, updatedAt: now,
+    }));
+  }
   await assertFails(updateDoc(attemptRef, { status: "confirmed", updatedAt: Timestamp.now() }));
   await assertSucceeds(updateDoc(attemptRef, {
     status: "confirmed",
@@ -167,6 +204,13 @@ try {
     atsJobId: "greenhouse:affirm:7985862004",
     canonicalUrl: "https://job-boards.greenhouse.io/affirm/jobs/7985862004",
   }));
+  // Application Memory remains deliberately Greenhouse-only despite the
+  // broader atsJobs association provider support.
+  await assertFails(setDoc(doc(userA, "users", "user-a", "applicationMemories", encodeURIComponent(ashbyId)), {
+    ...v2MemoryData, atsJobId: ashbyId, atsJobDocumentId: encodeURIComponent(ashbyId),
+    canonicalUrl: "https://jobs.ashbyhq.com/baseten/fb886b59-fdc3-4315-a9b3-c49808bcd2ce",
+    boardToken: "baseten", jobId: "fb886b59-fdc3-4315-a9b3-c49808bcd2ce",
+  }));
   const originalCreatedAt = (await getDoc(memoryRef)).data().createdAt;
   await assertSucceeds(updateDoc(memoryRef, {
     resume: { fileName: "resume.pdf", fileSize: 1234, mimeType: "application/pdf", storageStatus: "reference_only", storagePath: null },
@@ -182,6 +226,7 @@ try {
   await assertFails(getDoc(doc(anonymous, "users", "user-a", "applicationMemories", atsDocumentId, "answers", firstAnswer.fieldKey)));
   await assertSucceeds(updateDoc(answerRef, { value: "10+", revision: 2, updatedAt: Timestamp.now() }));
   await assertFails(updateDoc(answerRef, { atsJobId: "greenhouse:affirm:1", revision: 3, updatedAt: Timestamp.now() }));
+  await assertFails(setDoc(doc(userA, "users", "user-a", "applicationMemories", atsDocumentId, "answers", "ashby_answer"), { ...v2Answer, atsJobId: ashbyId, fieldKey: "ashby_answer" }));
   await assertFails(updateDoc(answerRef, { revision: 4, updatedAt: Timestamp.now() }));
   await assertFails(setDoc(doc(userA, "users", "user-a", "applicationMemories", atsDocumentId, "answers", "wrong_id"), { ...v2Answer, fieldKey: "right_id" }));
   await assertFails(setDoc(doc(userA, "users", "user-a", "applicationMemories", atsDocumentId, "answers", "date_of_birth"), { ...v2Answer, fieldKey: "date_of_birth" }));
@@ -239,6 +284,10 @@ try {
   }));
   await assertSucceeds(getDoc(legacyRef));
   await assertFails(updateDoc(legacyRef, { updatedAt: Timestamp.now() }));
+  await assertFails(setDoc(doc(userA, "users", "user-a", "applicationMemories", encodeURIComponent(ashbyId) + "_v1"), {
+    schemaVersion: 1, atsJobId: ashbyId, provider: "greenhouse", canonicalUrl: "https://jobs.ashbyhq.com/baseten/fb886b59-fdc3-4315-a9b3-c49808bcd2ce",
+    status: "draft", answers: [firstAnswer], resume: null, createdAt: now, updatedAt: now,
+  }));
   await assertFails(setDoc(legacyRef, { ...v2MemoryData, atsJobDocumentId: legacyId, atsJobId: "greenhouse:affirm:7985862999", canonicalUrl: "https://job-boards.greenhouse.io/affirm/jobs/7985862999" }));
 
   const sharedPostingA = doc(userA, "users", "user-a", "applications", "linkedin_4470021362");

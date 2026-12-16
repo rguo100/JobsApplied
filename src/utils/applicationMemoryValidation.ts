@@ -95,7 +95,9 @@ export function validateAndNormalizeApplicationMemoryAnswerV2(
   answer: ApplicationMemoryAnswerV2Input,
 ): ApplicationMemoryAnswerV2Input {
   const normalized = validateAndNormalizeSavedAnswer(answer);
-  return { atsJobId: parseAtsJobId(answer.atsJobId).canonicalId, ...normalized };
+  const identity = parseAtsJobId(answer.atsJobId);
+  if (identity.provider !== "greenhouse") throw new Error("Application Memory supports Greenhouse identities only.");
+  return { atsJobId: identity.canonicalId, ...normalized };
 }
 
 /** V2 parent validation intentionally excludes answers; they live in a subcollection. */
@@ -104,6 +106,7 @@ export function validateAndNormalizeApplicationMemoryV2Parent(
 ): ApplicationMemoryV2ParentInput & { boardToken: string; jobId: string } {
   if (!input || typeof input !== "object") throw new Error("Application memory input is required.");
   const identity = parseAtsJobId(input.atsJobId);
+  if (identity.provider !== "greenhouse") throw new Error("Application Memory supports Greenhouse identities only.");
   if (input.atsJobDocumentId !== getAtsJobDocumentId(identity.canonicalId)) {
     throw new Error("Application memory document identity is invalid.");
   }
@@ -157,6 +160,7 @@ export function validateAndNormalizeResumeReference(resume: ResumeReference): Re
 export function validateApplicationMemoryInput(input: ApplicationMemoryDraftInput): ApplicationMemoryDraftInput {
   if (!input || typeof input !== "object") throw new Error("Application memory input is required.");
   const identity = parseAtsJobId(input.atsJobId);
+  if (identity.provider !== "greenhouse") throw new Error("Application Memory supports Greenhouse identities only.");
   const canonicalUrl = requireTrimmedString(input.canonicalUrl, "Canonical URL", MAX_CANONICAL_URL_LENGTH);
   let url: URL;
   try { url = new URL(canonicalUrl); }

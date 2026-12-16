@@ -214,6 +214,28 @@ const tests: TestCase[] = [
     },
   },
   {
+    name: "Scenario 6b: Canonical inherited status renders without a sibling application or mutation controls",
+    run: () => {
+      const widget = new LinkedInWidget({ onMarkApplied: async () => {}, onUndo: async () => {} });
+      widget.setState({
+        mode: "applied",
+        job: mockJobA,
+        application: null,
+        displayStatus: "applied",
+        displayAppliedAt: undefined,
+        canonicalInherited: true,
+        canMutate: false,
+      });
+      const shadow = (widget.getRootElement() as any).shadowRoot as MockShadowRoot;
+      assert(shadow.innerHTML.includes("Tracked"));
+      assert(shadow.innerHTML.includes("Applied"));
+      assert(!shadow.innerHTML.includes("Not applied"));
+      assert(!shadow.innerHTML.includes("id=\"btn-undo\""));
+      assert(!shadow.innerHTML.includes("id=\"btn-mark-applied\""));
+      assert(!shadow.innerHTML.includes("Today"), "an ambiguous inherited applied date is not fabricated");
+    },
+  },
+  {
     name: "Scenario 7: Undo confirmation resets automatically when navigating to another job",
     run: () => {
       const widget = new LinkedInWidget({

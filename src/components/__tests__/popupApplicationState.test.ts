@@ -23,6 +23,16 @@ function application(status: ApplicationStatus): Application {
 }
 
 assert.equal(isPopupApplicationTracked(null), false, "missing document must be Not tracked");
+assert.equal(
+  isPopupApplicationTracked(null, true, "applied"),
+  true,
+  "verified canonical inherited status must display as tracked without a sibling document"
+);
+assert.equal(
+  isPopupApplicationTracked(null, true, undefined),
+  false,
+  "canonical association without a resolved application status is not itself an application"
+);
 
 for (const status of ["applied", "interview", "offer", "rejected", "rejected_after_interview", "saved"] as const) {
   assert.equal(

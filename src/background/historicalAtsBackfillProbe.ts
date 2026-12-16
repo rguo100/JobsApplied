@@ -13,6 +13,11 @@ export type HistoricalAtsProbeOutcome =
   | "NO_DESTINATION" | "IDENTITY_MISMATCH" | "AMBIGUOUS_DESTINATION" | "TIMEOUT"
   | "ACCESS_RESTRICTED" | "ALREADY_APPLIED_NO_DESTINATION" | "JOB_CLOSED_NO_DESTINATION" | "ERROR" | "CANCELLED";
 
+/** Sanitized state for the optional, isolated redirect resolver. */
+export type HistoricalAtsRedirectDiagnostic =
+  | "permission_not_granted" | "resolver_not_invoked" | "opaque_redirect"
+  | "unsupported_final_destination" | "timeout_or_network_failure" | "resolved";
+
 export interface HistoricalAtsProbeRequest {
   documentId: string;
   linkedInPostingId: string;
@@ -25,6 +30,10 @@ export interface HistoricalAtsProbeResult extends HistoricalAtsProbeRequest {
   proposedAtsJobId?: string;
   canonicalUrl?: string;
   destinationSource?: "NATIVE_APPLY" | "NATIVE_APPLIED_COMPANY_SITE" | "BOTH";
+  unsupportedDestinationHostname?: string;
+  unsupportedDestinationPath?: string;
+  unsupportedReason?: "unsupported_host" | "unsupported_url_format";
+  redirectDiagnostic?: HistoricalAtsRedirectDiagnostic;
   outcome: HistoricalAtsProbeOutcome;
   reason: string;
   durationMs?: number;

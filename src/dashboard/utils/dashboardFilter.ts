@@ -1,13 +1,141 @@
 import { Application, ApplicationStatus } from "../../types/application";
 import { Timestamp } from "firebase/firestore";
+import { parseAtsJobId } from "../../types/ats";
 
 export type SortOption = "newest" | "oldest" | "company_asc";
+export type ApplicationDatePreset = "all_time" | "today" | "yesterday" | "this_week" | "last_week" | "last_7_days" | "last_30_days" | "this_month" | "last_month" | "custom";
+
+export interface ApplicationDateFilter {
+  preset: ApplicationDatePreset;
+  from: string;
+  to: string;
+}
+
+export interface DateRangeBounds {
+  startInclusiveMs?: number;
+  endExclusiveMs?: number;
+  error?: string;
+}
 
 export interface DashboardFilterState {
   searchQuery: string;
   statusFilter: ApplicationStatus | "all";
   companyFilter: string; // "all" or specific company name
   sortBy: SortOption;
+  dateFilter?: ApplicationDateFilter;
+}
+
+export interface ConversionAnalyticsFilterState {
+  searchQuery: string;
+  companyFilter: string;
+  dateFilter?: ApplicationDateFilter;
+}
+
+function startOfLocalDay(date: Date): Date {
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate());
+}
+
+function addLocalDays(date: Date, days: number): Date {
+  const result = new Date(date.getFullYear(), date.getMonth(), date.getDate());
+  result.setDate(result.getDate() + days);
+  return result;
+}
+
+function parseDateInput(value: string): Date | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+  const [year, month, day] = value.split("-").map(Number);
+  const date = new Date(year, month - 1, day);
+  return date.getFullYear() === year && date.getMonth() === month - 1 && date.getDate() === day ? date : null;
+}
+
+/** Builds local-calendar boundaries. The exclusive end is always the next
+ * local midnight, including across DST and month/year transitions. */
+export function getApplicationDateRange(
+  filter: ApplicationDateFilter | undefined,
+  referenceDate: Date = new Date(),
+): DateRangeBounds {
+  const preset = filter?.preset || "all_time";
+  if (preset === "all_time") return {};
+  const today = startOfLocalDay(referenceDate);
+  const tomorrow = addLocalDays(today, 1);
+  if (preset === "today") return { startInclusiveMs: today.getTime(), endExclusiveMs: tomorrow.getTime() };
+  if (preset === "yesterday") return { startInclusiveMs: addLocalDays(today, -1).getTime(), endExclusiveMs: today.getTime() };
+  const monday = addLocalDays(today, -((today.getDay() + 6) % 7));
+  if (preset === "this_week") return { startInclusiveMs: monday.getTime(), endExclusiveMs: addLocalDays(monday, 7).getTime() };
+  if (preset === "last_week") return { startInclusiveMs: addLocalDays(monday, -7).getTime(), endExclusiveMs: monday.getTime() };
+  if (preset === "last_7_days") return { startInclusiveMs: addLocalDays(today, -6).getTime(), endExclusiveMs: tomorrow.getTime() };
+  if (preset === "last_30_days") return { startInclusiveMs: addLocalDays(today, -29).getTime(), endExclusiveMs: tomorrow.getTime() };
+  if (preset === "this_month") {
+    const start = new Date(today.getFullYear(), today.getMonth(), 1);
+    return { startInclusiveMs: start.getTime(), endExclusiveMs: new Date(today.getFullYear(), today.getMonth() + 1, 1).getTime() };
+  }
+  if (preset === "last_month") {
+    const start = new Date(today.getFullYear(), today.getMonth() - 1, 1);
+    return { startInclusiveMs: start.getTime(), endExclusiveMs: new Date(today.getFullYear(), today.getMonth(), 1).getTime() };
+  }
+  if (preset === "custom") {
+    const from = filter?.from ? parseDateInput(filter.from) : null;
+    const to = filter?.to ? parseDateInput(filter.to) : null;
+    if (filter?.from && !from) return { error: "Enter a valid From date." };
+    if (filter?.to && !to) return { error: "Enter a valid To date." };
+    if (from && to && from.getTime() > to.getTime()) return { error: "From date must be on or before To date." };
+    return {
+      ...(from ? { startInclusiveMs: from.getTime() } : {}),
+      ...(to ? { endExclusiveMs: addLocalDays(to, 1).getTime() } : {}),
+    };
+  }
+  return {};
+}
+
+/** Reads only appliedAt; unlike dashboard sort order, no createdAt fallback. */
+export function getAppliedAtTimestampMillis(value: unknown): number | null {
+  if (value == null) return null;
+  try {
+    let millis: number;
+    if (value instanceof Date) millis = value.getTime();
+    else if (typeof value === "number") millis = value;
+    else if (typeof value === "object" && value !== null && "toMillis" in value && typeof value.toMillis === "function") millis = value.toMillis();
+    else if (typeof value === "object" && value !== null && "toDate" in value && typeof value.toDate === "function") millis = value.toDate().getTime();
+    else if (typeof value === "object" && value !== null && "seconds" in value && typeof value.seconds === "number") {
+      const nanos = "nanoseconds" in value && typeof value.nanoseconds === "number" ? value.nanoseconds : 0;
+      millis = value.seconds * 1000 + nanos / 1_000_000;
+    } else return null;
+    return Number.isFinite(millis) && Number.isFinite(new Date(millis).getTime()) ? millis : null;
+  } catch { return null; }
+}
+
+export function matchesApplicationDateFilter(
+  appliedAt: unknown,
+  filter: ApplicationDateFilter | undefined,
+  referenceDate: Date = new Date(),
+): boolean {
+  const range = getApplicationDateRange(filter, referenceDate);
+  if (range.error) return false;
+  if ((range.startInclusiveMs === undefined && range.endExclusiveMs === undefined)) return true;
+  const millis = getAppliedAtTimestampMillis(appliedAt);
+  if (millis === null) return false;
+  return (range.startInclusiveMs === undefined || millis >= range.startInclusiveMs)
+    && (range.endExclusiveMs === undefined || millis < range.endExclusiveMs);
+}
+
+/** Search, company, and application-date filters shared by the Dashboard table
+ * and conversion analytics. Status is deliberately excluded from this cohort. */
+export function filterApplicationsForConversionAnalytics<T extends Application>(
+  applications: T[],
+  filterState: ConversionAnalyticsFilterState,
+  referenceDate: Date = new Date(),
+): T[] {
+  const normalizedQuery = (filterState.searchQuery || "").trim().toLowerCase();
+  const normalizedCompany = (filterState.companyFilter || "all").trim();
+  return applications.filter((app) => {
+    if (normalizedQuery.length > 0) {
+      const companyMatch = (app.company || "").toLowerCase().includes(normalizedQuery);
+      const titleMatch = (app.title || "").toLowerCase().includes(normalizedQuery);
+      if (!companyMatch && !titleMatch) return false;
+    }
+    if (normalizedCompany !== "all" && (app.company || "").trim().toLowerCase() !== normalizedCompany.toLowerCase()) return false;
+    return matchesApplicationDateFilter(app.appliedAt, filterState.dateFilter, referenceDate);
+  });
 }
 
 export interface SummaryCounts {
@@ -28,7 +156,10 @@ export function deduplicateVerifiedAtsApplications<T extends Application>(applic
   const result: T[] = [];
   const byAtsJobId = new Map<string, number>();
   for (const app of applications) {
-    const atsJobId = app.atsProvider === "greenhouse" && app.atsJobId ? app.atsJobId : null;
+    let atsJobId: string | null = null;
+    try {
+      if (app.atsProvider && app.atsJobId && parseAtsJobId(app.atsJobId).provider === app.atsProvider) atsJobId = app.atsJobId;
+    } catch { /* invalid metadata is intentionally not deduplicated */ }
     if (!atsJobId || (app.source !== "linkedin" && app.source !== "greenhouse")) {
       result.push(app);
       continue;
@@ -156,42 +287,14 @@ export function calculateSummaryCounts(applications: Application[]): SummaryCoun
  */
 export function filterAndSortApplications<T extends Application>(
   applications: T[],
-  filterState: DashboardFilterState
+  filterState: DashboardFilterState,
+  referenceDate: Date = new Date(),
 ): T[] {
-  const normalizedQuery = (filterState.searchQuery || "").trim().toLowerCase();
   const normalizedStatus = filterState.statusFilter;
-  const normalizedCompany = (filterState.companyFilter || "all").trim();
 
   // 1. Filter applications
-  const filtered = applications.filter((app) => {
-    // Search filter (company or title)
-    if (normalizedQuery.length > 0) {
-      // Deliberately search only the two fields named by the Dashboard input.
-      // Location and other metadata may contain stale or malformed page text.
-      const companyMatch = (app.company || "").toLowerCase().includes(normalizedQuery);
-      const titleMatch = (app.title || "").toLowerCase().includes(normalizedQuery);
-      if (!companyMatch && !titleMatch) {
-        return false;
-      }
-    }
-
-    // Status filter
-    if (normalizedStatus !== "all") {
-      if (app.status !== normalizedStatus) {
-        return false;
-      }
-    }
-
-    // Company filter
-    if (normalizedCompany !== "all") {
-      const appCompany = (app.company || "").trim();
-      if (appCompany.toLowerCase() !== normalizedCompany.toLowerCase()) {
-        return false;
-      }
-    }
-
-    return true;
-  });
+  const cohort = filterApplicationsForConversionAnalytics(applications, filterState, referenceDate);
+  const filtered = normalizedStatus === "all" ? cohort : cohort.filter((app) => app.status === normalizedStatus);
 
   // 2. Sort applications
   return filtered.sort((a, b) => {

@@ -1,5 +1,5 @@
 import { Job } from "../../types/job";
-import { Application } from "../../types/application";
+import { Application, ApplicationStatus } from "../../types/application";
 import { Timestamp } from "firebase/firestore";
 import { getApplicationStatusLabel } from "./applicationStatusLabel";
 
@@ -19,6 +19,9 @@ export interface WidgetState {
   mode: WidgetStateMode;
   job: Job | null;
   application: Application | null;
+  displayStatus?: ApplicationStatus;
+  displayAppliedAt?: Application["appliedAt"];
+  canonicalInherited?: boolean;
   isMutating: boolean;
   errorMessage: string | null;
   confirmingUndo: boolean;
@@ -111,7 +114,7 @@ export class LinkedInWidget {
   }
 
   private render() {
-    const { mode, job, application, isMutating, errorMessage, confirmingUndo, canMutate } = this.state;
+    const { mode, job, application, displayStatus, displayAppliedAt, canonicalInherited, isMutating, errorMessage, confirmingUndo, canMutate } = this.state;
 
     if (mode !== this.lastRenderedMode) {
       this.lastRenderedMode = mode;
@@ -403,8 +406,9 @@ export class LinkedInWidget {
     }
     // STATE 2 — TRACKED APPLICATION
     else if (mode === "applied") {
-      const dateStr = formatDisplayDate(application?.appliedAt);
-      const currentStatus = application?.status || "applied";
+      const resolvedDate = displayAppliedAt ?? application?.appliedAt;
+      const dateStr = canonicalInherited && !resolvedDate ? "" : formatDisplayDate(resolvedDate);
+      const currentStatus = displayStatus || application?.status || "applied";
       const statusLabel = getApplicationStatusLabel(currentStatus);
 
       let statusInfoHtml = "";
@@ -478,7 +482,7 @@ export class LinkedInWidget {
           }
         </div>
         ${
-          confirmingUndo
+          confirmingUndo && canMutate
             ? `
             <div class="confirm-box">
               <span class="confirm-text">Remove this application from your tracker?</span>

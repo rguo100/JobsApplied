@@ -33,6 +33,10 @@
     "https://identitytoolkit.googleapis.com/*",
     "https://securetoken.googleapis.com/*"
   ],
+  "optional_host_permissions": [
+    "https://grnh.se/*",
+    "https://tnl2.jometer.com/*"
+  ],
   "content_scripts": [
     {
       "matches": [

@@ -5,7 +5,8 @@ import {
   markJobAsApplied,
   deleteApplication,
 } from "../services/applicationService";
-import { canTakeVisiblePostingAction, subscribeToResolvedApplicationStatus } from "../services/applicationStatusResolver";
+import { subscribeToResolvedApplicationStatus } from "../services/applicationStatusResolver";
+import { createApplicationStatusResponse } from "./applicationStatusResponse";
 import { ExtensionMessage, Job } from "../types/job";
 import { Application } from "../types/application";
 import {
@@ -14,9 +15,9 @@ import {
   isCurrentSubscription,
 } from "./subscriptionGeneration";
 import { linkLinkedInPostingToAtsJob, persistVerifiedHistoricalLinkedInAssociation } from "../services/atsJobService";
-import { parseAtsJobId } from "../types/ats";
+import { isCanonicalAtsUrl, parseAtsJobId } from "../types/ats";
 import type { LinkedInApplyStartedMessage, LinkedInAtsDiscoveredMessage } from "../content/linkedinApplyDiscovery";
-import { detectGreenhouseJob } from "../content/greenhouse/greenhouseDetection";
+import { detectAtsJob } from "../content/atsDetection";
 import type {
   GreenhouseAssociationResponse,
   GreenhouseConfirmLinkMessage,
@@ -48,11 +49,16 @@ import {
   HistoricalAtsProbeRun,
   isValidProbeRequest,
 } from "./historicalAtsBackfillProbe";
+import { resolveRecruitmentRedirect } from "./recruitmentRedirectResolver";
 
 const DISCOVERY_STORAGE_KEY = "appliedyet.discoverySessions.v1";
 const HISTORICAL_ATS_PROBE_ISOLATED_TABS_KEY = "appliedyet.historicalAtsProbe.isolatedTabs.v1";
 const HISTORICAL_ATS_BACKFILL_CONFIRMATION_KEY = "appliedyet.historicalAtsBackfill.confirmation.v1";
 const HISTORICAL_ATS_PROBE_LEDGER_KEY = "appliedyet.historicalAtsProbe.ledger.v1";
+// Increment only when adding a strict destination detector. Unsupported
+// records from older detector versions then become eligible once, while
+// NO_DESTINATION and other terminal evidence stays ledgered.
+export const HISTORICAL_ATS_DETECTOR_VERSION = 7;
 const HISTORICAL_ATS_BACKFILL_CONFIRMATION_TTL_MS = 2 * 60 * 1000;
 let historicalBackfillPersistenceInFlight = false;
 
@@ -65,7 +71,7 @@ interface HistoricalAtsBackfillConfirmation {
 }
 interface HistoricalAtsProbeLedger {
   uid: string;
-  entries: Record<string, { outcome: HistoricalAtsProbeResult["outcome"]; updatedAt: number }>;
+  entries: Record<string, { outcome: HistoricalAtsProbeResult["outcome"]; updatedAt: number; detectorVersion?: number }>;
 }
 function logHistoricalBackfillStage(stage: string, details: Record<string, unknown> = {}): void {
   console.info("[AppliedYet Historical Backfill]", { stage, ...details });
@@ -116,7 +122,20 @@ async function recordHistoricalProbeLedger(uid: string, result: HistoricalAtsPro
   // the ledger is only for records that discovery cannot currently resolve.
   if (result.outcome === "CANCELLED" || result.outcome === "VERIFIED_DESTINATION") return;
   const ledger = await readHistoricalProbeLedger(uid);
-  await chrome.storage.local.set({ [HISTORICAL_ATS_PROBE_LEDGER_KEY]: { ...ledger, entries: { ...ledger.entries, [result.documentId]: { outcome: result.outcome, updatedAt: Date.now() } } } satisfies HistoricalAtsProbeLedger });
+  await chrome.storage.local.set({ [HISTORICAL_ATS_PROBE_LEDGER_KEY]: { ...ledger, entries: { ...ledger.entries, [result.documentId]: { outcome: result.outcome, updatedAt: Date.now(), detectorVersion: HISTORICAL_ATS_DETECTOR_VERSION } } } satisfies HistoricalAtsProbeLedger });
+}
+function isRetryableRedirectCheckpointResult(result: HistoricalAtsProbeResult | undefined): boolean {
+  return result?.outcome === "UNSUPPORTED_ATS"
+    && (result.unsupportedDestinationHostname === "grnh.se" || result.unsupportedDestinationHostname === "tnl2.jometer.com");
+}
+export function canRetryHistoricalProbeEntry(
+  entry: HistoricalAtsProbeLedger["entries"][string] | undefined,
+  documentId: string,
+  checkpoint: HistoricalAtsProbeRun | null,
+): boolean {
+  return !entry || entry.outcome === "VERIFIED_DESTINATION"
+    || (entry.outcome === "UNSUPPORTED_ATS" && entry.detectorVersion !== HISTORICAL_ATS_DETECTOR_VERSION)
+    || isRetryableRedirectCheckpointResult(checkpoint?.results.find((result) => result.documentId === documentId));
 }
 function verifiedHistoricalBackfillResults(run: HistoricalAtsProbeRun, documentIds: unknown): HistoricalAtsProbeResult[] | null {
   if (!Array.isArray(documentIds) || !documentIds.length || documentIds.length > HISTORICAL_ATS_PROBE_MAX_ITEMS || documentIds.some((id) => typeof id !== "string")) return null;
@@ -129,7 +148,7 @@ function verifiedHistoricalBackfillResults(run: HistoricalAtsProbeRun, documentI
     if (!request || request.linkedInPostingId !== result.linkedInPostingId || result.observedPostingId !== request.linkedInPostingId || result.outcome !== "VERIFIED_DESTINATION" || !result.proposedAtsJobId || !result.canonicalUrl || !result.destinationSource) return null;
     try {
       const identity = parseAtsJobId(result.proposedAtsJobId);
-      if (result.canonicalUrl !== `https://job-boards.greenhouse.io/${identity.boardToken}/jobs/${identity.jobId}`) return null;
+      if (!isCanonicalAtsUrl(identity, result.canonicalUrl)) return null;
     } catch { return null; }
   }
   return selected.map(([result]) => result);
@@ -145,8 +164,34 @@ async function advanceHistoricalProbe(run: HistoricalAtsProbeRun): Promise<void>
 function isProbeExtensionPage(sender: chrome.runtime.MessageSender): boolean {
   return Boolean(sender.url && sender.url.startsWith(chrome.runtime.getURL("backfill-poc.html")));
 }
-async function handleHistoricalProbeMessage(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown> {
+async function hasRecruitmentRedirectPermission(rawUrl: string): Promise<boolean> {
+  let origin: string;
+  try {
+    const url = new URL(rawUrl);
+    if (url.hostname !== "grnh.se" && url.hostname !== "tnl2.jometer.com") return false;
+    origin = `${url.origin}/*`;
+  } catch { return false; }
+  return new Promise((resolve) => chrome.permissions.contains({ origins: [origin] }, (granted) => resolve(Boolean(granted) && !chrome.runtime.lastError)));
+}
+export function isHistoricalProbeMessage(message: unknown): message is Record<string, unknown> {
+  return Boolean(message && typeof message === "object" && "type" in message && (
+    String((message as { type: unknown }).type).startsWith("HISTORICAL_ATS_PROBE_")
+    || String((message as { type: unknown }).type).startsWith("HISTORICAL_ATS_BACKFILL_")
+    || (message as { type: unknown }).type === "HISTORICAL_ATS_RESOLVE_REDIRECT"
+  ));
+}
+export async function handleHistoricalProbeMessage(message: Record<string, unknown>, sender: chrome.runtime.MessageSender): Promise<unknown> {
   if (!__APPLIEDYET_HISTORICAL_POC__) return { success: false, error: "Historical backfill PoC is disabled in this build." };
+  if (message.type === "HISTORICAL_ATS_RESOLVE_REDIRECT") {
+    const run = await readHistoricalProbe();
+    const active = run && sender.tab?.id === run.tabId ? activeProbeRequest(run) : null;
+    if (!run || !active || message.runId !== run.runId || message.documentId !== active.documentId || message.linkedInPostingId !== active.linkedInPostingId || typeof message.redirectUrl !== "string") return { success: false, error: "The isolated redirect request was not current." };
+    if (!await hasRecruitmentRedirectPermission(message.redirectUrl)) return { success: true, outcome: "permission_not_granted", reason: "Optional permission for the allowlisted redirect host was not granted." };
+    const resolution = await resolveRecruitmentRedirect(message.redirectUrl);
+    if (resolution.kind === "resolved") return { success: true, outcome: "resolved", atsJobId: resolution.detection.identity.canonicalId, canonicalUrl: resolution.detection.canonicalUrl };
+    if (resolution.kind === "unsupported_destination") return { success: true, outcome: "unsupported_final_destination", reason: "The allowlisted redirect did not resolve to a supported strict ATS destination." };
+    return { success: true, outcome: resolution.diagnostic === "opaque_redirect" ? "opaque_redirect" : "timeout_or_network_failure", reason: resolution.reason };
+  }
   if (message.type === "HISTORICAL_ATS_PROBE_START") {
     if (!isProbeExtensionPage(sender)) return { success: false, error: "Development-only runner is unavailable from this page." };
     let requested = Array.isArray(message.items) ? message.items.filter(isValidProbeRequest) : [];
@@ -155,7 +200,8 @@ async function handleHistoricalProbeMessage(message: Record<string, unknown>, se
     let uid: string;
     try { uid = await requireAuthenticatedUid(); } catch (error) { return { success: false, error: error instanceof Error ? error.message : "Sign in through AppliedYet first." }; }
     const ledger = await readHistoricalProbeLedger(uid);
-    requested = requested.filter((item) => ledger.entries[item.documentId]?.outcome === "VERIFIED_DESTINATION" || !ledger.entries[item.documentId]);
+    const checkpoint = await readStoredHistoricalProbe();
+    requested = requested.filter((item) => canRetryHistoricalProbeEntry(ledger.entries[item.documentId], item.documentId, checkpoint?.uid === uid ? checkpoint : null));
     if (!requested.length) return { success: false, error: "Every selected record already has a saved discovery outcome." };
     // Do not load any LinkedIn URL until the dry-run state is durable. This
     // prevents a content-script initialization race with normal persistence.
@@ -198,7 +244,8 @@ async function handleHistoricalProbeMessage(message: Record<string, unknown>, se
     if (!isProbeExtensionPage(sender)) return { success: false };
     try {
       const uid = await requireAuthenticatedUid();
-      return { success: true, documentIds: Object.entries((await readHistoricalProbeLedger(uid)).entries).filter(([, entry]) => entry.outcome !== "VERIFIED_DESTINATION").map(([documentId]) => documentId) };
+      const checkpoint = await readStoredHistoricalProbe();
+      return { success: true, documentIds: Object.entries((await readHistoricalProbeLedger(uid)).entries).filter(([documentId, entry]) => !canRetryHistoricalProbeEntry(entry, documentId, checkpoint?.uid === uid ? checkpoint : null)).map(([documentId]) => documentId) };
     } catch (error) { return { success: false, error: error instanceof Error ? error.message : "Sign in through AppliedYet first." }; }
   }
   if (message.type === "HISTORICAL_ATS_BACKFILL_PREPARE") {
@@ -279,6 +326,10 @@ async function handleHistoricalProbeMessage(message: Record<string, unknown>, se
       proposedAtsJobId: typeof message.proposedAtsJobId === "string" ? message.proposedAtsJobId : undefined,
       canonicalUrl: typeof message.canonicalUrl === "string" ? message.canonicalUrl : undefined,
       destinationSource: message.destinationSource === "NATIVE_APPLY" || message.destinationSource === "NATIVE_APPLIED_COMPANY_SITE" || message.destinationSource === "BOTH" ? message.destinationSource : undefined,
+      unsupportedDestinationHostname: typeof message.unsupportedDestinationHostname === "string" && /^[a-z0-9.-]{1,253}$/.test(message.unsupportedDestinationHostname) ? message.unsupportedDestinationHostname : undefined,
+      unsupportedDestinationPath: typeof message.unsupportedDestinationPath === "string" && /^\/(?:[a-z]+|:[a-z]+)(?:\/(?:[a-z]+|:[a-z]+))*$/.test(message.unsupportedDestinationPath) ? message.unsupportedDestinationPath : undefined,
+      unsupportedReason: message.unsupportedReason === "unsupported_host" || message.unsupportedReason === "unsupported_url_format" ? message.unsupportedReason : undefined,
+      redirectDiagnostic: message.redirectDiagnostic === "permission_not_granted" || message.redirectDiagnostic === "resolver_not_invoked" || message.redirectDiagnostic === "opaque_redirect" || message.redirectDiagnostic === "unsupported_final_destination" || message.redirectDiagnostic === "timeout_or_network_failure" || message.redirectDiagnostic === "resolved" ? message.redirectDiagnostic : undefined,
       outcome: message.outcome as HistoricalAtsProbeResult["outcome"],
       reason: typeof message.reason === "string" ? message.reason : "No reason supplied.",
       durationMs: typeof message.durationMs === "number" ? message.durationMs : undefined,
@@ -474,7 +525,7 @@ async function handleDiscoveryMessage(
   if (message.type === "LINKEDIN_ATS_DISCOVERED") {
     const senderUrl = sender.url || "";
     const validSender = /^https:\/\/(?:www\.)?linkedin\.com\/jobs(?:\/|\?|$)/.test(senderUrl);
-    const detection = detectGreenhouseJob(message.canonicalUrl);
+    const detection = detectAtsJob(message.canonicalUrl);
     if (!validSender || !detection || detection.identity.canonicalId !== message.atsJobId || message.job.source !== "linkedin" || !message.job.externalJobId) {
       logMessageStage(requestId, "pre-navigation-association-skipped", { reason: "invalid-evidence" });
       return { success: false, outcome: "rejected" };
@@ -652,7 +703,7 @@ if (auth) {
 // they survive either page replacing its content script during navigation.
 if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
   chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
-    if (message && typeof message === "object" && "type" in message && (String(message.type).startsWith("HISTORICAL_ATS_PROBE_") || String(message.type).startsWith("HISTORICAL_ATS_BACKFILL_"))) {
+    if (isHistoricalProbeMessage(message)) {
       handleHistoricalProbeMessage(message as Record<string, unknown>, sender)
         .then((response) => {
           sendResponse(response);
@@ -798,19 +849,8 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onConnect) {
           { source: source as Job["source"], externalJobId },
           (resolution) => {
             if (!isCurrentSubscription(activePorts.get(port), generation)) return;
-            const application = resolution.kind === "direct"
-              ? resolution.application
-              : resolution.kind === "canonical" && resolution.application
-                ? resolution.application : null;
             try {
-              port.postMessage({
-                type: "APPLICATION_DATA",
-                source,
-                externalJobId,
-                application,
-                safeMutation: canTakeVisiblePostingAction(resolution),
-                resolutionKind: resolution.kind,
-              } as ExtensionMessage);
+              port.postMessage(createApplicationStatusResponse(source, externalJobId, resolution));
             } catch {
               // Port closed
             }

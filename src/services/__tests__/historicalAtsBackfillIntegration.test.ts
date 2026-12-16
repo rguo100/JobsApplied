@@ -23,6 +23,19 @@ try {
   assert.equal(await persistVerifiedHistoricalLinkedInAssociation(uid, { documentId: appId, linkedInPostingId: posting, atsJobId: ats, canonicalUrl: url }), "PERSISTED");
   const updated = (await getDoc(ref)).data()!; assert.equal(updated.status, "applied"); assert.deepEqual(updated.appliedAt, original.appliedAt); assert.deepEqual(updated.createdAt, original.createdAt); assert.equal(updated.url, original.url); assert.equal(updated.custom, "preserve"); assert.equal(updated.atsJobId, ats);
   assert.equal(await persistVerifiedHistoricalLinkedInAssociation(uid, { documentId: appId, linkedInPostingId: posting, atsJobId: ats, canonicalUrl: url }), "ALREADY_LINKED");
+  const ashbyPosting = "4499495347", ashbyAppId = `legacy_${ashbyPosting}`, ashbyAts = "ashby:baseten:fb886b59-fdc3-4315-a9b3-c49808bcd2ce", ashbyUrl = "https://jobs.ashbyhq.com/baseten/fb886b59-fdc3-4315-a9b3-c49808bcd2ce";
+  await setDoc(doc(db, "users", uid, "applications", ashbyAppId), { ...original, externalJobId: ashbyPosting });
+  assert.equal(await persistVerifiedHistoricalLinkedInAssociation(uid, { documentId: ashbyAppId, linkedInPostingId: ashbyPosting, atsJobId: ashbyAts, canonicalUrl: ashbyUrl }), "PERSISTED");
+  assert.equal((await getDoc(doc(db, "users", uid, "applications", ashbyAppId))).data()!.atsProvider, "ashby");
+  for (const [provider, providerPosting, providerId, providerUrl] of [
+    ["careerpuck", "4499495348", "careerpuck:lyft:86935000002", "https://app.careerpuck.com/job-board/lyft/job/86935000002"],
+    ["lever", "4499495349", "lever:acme:fb886b59-fdc3-4315-a9b3-c49808bcd2ce", "https://jobs.lever.co/acme/fb886b59-fdc3-4315-a9b3-c49808bcd2ce"],
+  ] as const) {
+    const providerAppId = `legacy_${providerPosting}`;
+    await setDoc(doc(db, "users", uid, "applications", providerAppId), { ...original, externalJobId: providerPosting });
+    assert.equal(await persistVerifiedHistoricalLinkedInAssociation(uid, { documentId: providerAppId, linkedInPostingId: providerPosting, atsJobId: providerId, canonicalUrl: providerUrl }), "PERSISTED", `${provider} persistence`);
+    assert.equal((await getDoc(doc(db, "users", uid, "applications", providerAppId))).data()!.atsProvider, provider);
+  }
   assert.equal(await persistVerifiedHistoricalLinkedInAssociation(uid, { documentId: "missing", linkedInPostingId: posting, atsJobId: ats, canonicalUrl: url }), "APPLICATION_NOT_FOUND");
   assert.equal(await persistVerifiedHistoricalLinkedInAssociation(uid, { documentId: appId, linkedInPostingId: "1", atsJobId: ats, canonicalUrl: url }), "STALE_EVIDENCE");
   assert.equal(await persistVerifiedHistoricalLinkedInAssociation(uid, { documentId: appId, linkedInPostingId: posting, atsJobId: "greenhouse:affirm:bad", canonicalUrl: url }), "INVALID_EVIDENCE");
@@ -55,7 +68,7 @@ try {
   assert.equal(await persistVerifiedHistoricalLinkedInAssociation(uid, { documentId: appId, linkedInPostingId: posting, atsJobId: ats, canonicalUrl: url }), "FAILED");
   setAtsJobRepositoryTestContext({ firestore: db });
   assert.equal((await getDocs(collection(db, "users", uid, "applications"))).size, applicationCountBeforeDeniedTransaction, "a failed transaction creates no application documents");
-  assert.equal(applicationCountBeforeDeniedTransaction, 5, "backfill creates no additional application documents");
+  assert.equal(applicationCountBeforeDeniedTransaction, 8, "backfill creates no additional application documents");
   assert.equal((await getDocs(collection(db, "users", uid, "submissionAttempts"))).size, 0, "backfill creates no submission attempts");
   console.log("Historical ATS backfill emulator integration tests passed.");
 } finally { setAtsJobRepositoryTestContext(null); await deleteApp(otherApp); await deleteApp(app); }

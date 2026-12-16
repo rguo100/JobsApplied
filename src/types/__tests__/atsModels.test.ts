@@ -4,6 +4,8 @@ import {
   createGreenhouseAtsIdentity,
   getAtsJobDocumentId,
   getAtsJobIdFromDocumentId,
+  getCanonicalAtsUrl,
+  isCanonicalAtsUrl,
   parseAtsJobId,
 } from "../ats";
 import type { Application } from "../application";
@@ -32,7 +34,21 @@ for (const [boardToken, jobId] of [
 ] as const) {
   assert.throws(() => createGreenhouseAtsIdentity(boardToken, jobId));
 }
+for (const [canonicalId, canonicalUrl] of [
+  ["ashby:baseten:fb886b59-fdc3-4315-a9b3-c49808bcd2ce", "https://jobs.ashbyhq.com/baseten/fb886b59-fdc3-4315-a9b3-c49808bcd2ce"],
+  ["careerpuck:lyft:86935000002", "https://app.careerpuck.com/job-board/lyft/job/86935000002"],
+  ["lever:acme:fb886b59-fdc3-4315-a9b3-c49808bcd2ce", "https://jobs.lever.co/acme/fb886b59-fdc3-4315-a9b3-c49808bcd2ce"],
+] as const) {
+  const providerIdentity = parseAtsJobId(canonicalId);
+  assert.equal(providerIdentity.canonicalId, canonicalId);
+  assert.equal(getCanonicalAtsUrl(providerIdentity), canonicalUrl);
+  assert.equal(getAtsJobIdFromDocumentId(providerIdentity.documentId), canonicalId);
+}
 assert.throws(() => parseAtsJobId("lever:affirm:7985862003"));
+assert.equal(parseAtsJobId("career:stripe:8131144").canonicalId, "career:stripe:8131144");
+assert.equal(isCanonicalAtsUrl(parseAtsJobId("career:stripe:8131144"), "https://stripe.com/careers/listing/backend-engineer-link/8131144"), true);
+assert.equal(isCanonicalAtsUrl(parseAtsJobId("career:stripe:8131144"), "https://stripe.com/careers/listing/backend-engineer-link/8131145"), false);
+assert.equal(isCanonicalAtsUrl(parseAtsJobId("workday:unitytech-wd1-unity:jobreq-2616677"), "https://unitytech.wd1.myworkdayjobs.com/Unity/job/Toronto-ON/Software-Engineer_JOBREQ-2616677"), true);
 assert.throws(() => parseAtsJobId("https://boards.greenhouse.io/affirm/jobs/7985862003"));
 
 const parsed = parseAtsJobId(identity.canonicalId);

@@ -291,6 +291,9 @@ console.log("Running Day 5 Web Dashboard unit tests...");
   const visible = deduplicateVerifiedAtsApplications([linkedIn, greenhouse, unrelated]);
   assert.equal(visible.length, 2, "Linked ATS representations must not create duplicate rows");
   assert.equal(calculateSummaryCounts(visible).total, 2, "Linked ATS representations must not inflate statistics");
+  const ashbyLinkedA: Application = { ...linkedIn, externalJobId: "456", atsProvider: "ashby", atsJobId: "ashby:baseten:fb886b59-fdc3-4315-a9b3-c49808bcd2ce" };
+  const ashbyLinkedB: Application = { ...ashbyLinkedA, externalJobId: "457", updatedAt: later };
+  assert.equal(deduplicateVerifiedAtsApplications([ashbyLinkedA, ashbyLinkedB]).length, 1, "Verified non-Greenhouse identities deduplicate by canonical ATS identity");
   console.log("✓ PASS: Test 10: Linked Greenhouse and LinkedIn records are deduplicated without merging unrelated jobs");
 }
 

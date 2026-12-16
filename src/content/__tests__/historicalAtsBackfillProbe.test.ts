@@ -11,6 +11,11 @@ assert.equal(assessProbePage("123", job, verified, false, false, false, false)?.
 assert.equal(assessProbePage("123", { ...job, externalJobId: "999" }, { kind: "none" }, false, false, false, false)?.outcome, "IDENTITY_MISMATCH");
 assert.equal(assessProbePage("123", job, { kind: "ambiguous" }, false, false, false, false)?.outcome, "AMBIGUOUS_DESTINATION");
 assert.equal(assessProbePage("123", job, { kind: "easy_apply" }, false, false, false, false)?.outcome, "EASY_APPLY");
+const unsupported = assessProbePage("123", job, { kind: "unsupported", diagnostic: { hostname: "careers.example.test", path: "/:segment/:id", reason: "unsupported_host" } }, false, false, false, false);
+assert.equal(unsupported?.outcome, "UNSUPPORTED_ATS");
+assert.equal(unsupported?.unsupportedDestinationHostname, "careers.example.test");
+assert.equal(unsupported?.unsupportedDestinationPath, "/:segment/:id");
+assert.equal(unsupported?.unsupportedReason, "unsupported_host");
 assert.equal(assessProbePage("123", job, { kind: "none" }, true, false, false, false)?.outcome, "ACCESS_RESTRICTED");
 assert.equal(assessProbePage("123", null, { kind: "none" }, false, false, true, false)?.outcome, "JOB_UNAVAILABLE");
 assert.equal(assessProbePage("123", job, { kind: "none" }, false, true, false, false)?.outcome, "ALREADY_APPLIED_NO_DESTINATION");

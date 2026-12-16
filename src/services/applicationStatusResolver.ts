@@ -11,9 +11,9 @@ import { db } from "../firebase/firestore";
 import { Application, ApplicationDocument, ApplicationStatus, getApplicationDocId } from "../types/application";
 import { parseAtsJobId, type AtsJobIdentity } from "../types/ats";
 import type { Job } from "../types/job";
-import { getApplication } from "./applicationService";
 import {
   CanonicalApplicationContext,
+  getApplicationForStatusResolution,
   getCanonicalApplicationContext,
   resolveLinkedInPostingAtsIdentity,
 } from "./atsJobService";
@@ -70,9 +70,10 @@ function isValidApplication(application: Application): application is Applicatio
 }
 
 function optionalCanonicalIdentity(application: Application): AtsJobIdentity | undefined {
-  if (application.atsProvider !== "greenhouse" || !application.atsJobId) return undefined;
+  if (!application.atsProvider || !application.atsJobId) return undefined;
   try {
-    return parseAtsJobId(application.atsJobId);
+    const identity = parseAtsJobId(application.atsJobId);
+    return identity.provider === application.atsProvider ? identity : undefined;
   } catch {
     return undefined;
   }
@@ -138,7 +139,7 @@ export async function resolveApplicationStatus(
 ): Promise<ApplicationStatusResolution> {
   let direct: Application | null;
   try {
-    direct = await getApplication(uid, job.source, job.externalJobId);
+    direct = await getApplicationForStatusResolution(uid, job.source, job.externalJobId);
   } catch (error) {
     return { kind: "error", applications: [], error: error instanceof Error ? error : new Error("Failed to load direct application."), uniqueMutationTarget: false };
   }
@@ -187,6 +188,8 @@ export function subscribeToResolvedApplicationStatus(
   let canonicalUnsub: Unsubscribe | null = null;
   let metadataUnsub: Unsubscribe | null = null;
   let linkedUnsubs: Unsubscribe[] = [];
+  let directUnsub: Unsubscribe = () => {};
+  let reverseUnsub: Unsubscribe | null = null;
   let observedCanonicalId: string | null = null;
   const unsubscribeAllCanonical = () => {
     canonicalUnsub?.(); metadataUnsub?.();
@@ -197,6 +200,14 @@ export function subscribeToResolvedApplicationStatus(
     if (disposed) return;
     onError?.(error);
     onUpdate({ kind: "error", applications: [], error, uniqueMutationTarget: false });
+  };
+  const registerSnapshot = (subscribe: () => Unsubscribe): Unsubscribe => {
+    try {
+      return subscribe();
+    } catch (error) {
+      reportListenerError(error instanceof Error ? error : new Error("Firestore subscription failed."));
+      return () => {};
+    }
   };
   const refresh = async () => {
     const current = ++generation;
@@ -213,7 +224,7 @@ export function subscribeToResolvedApplicationStatus(
     unsubscribeAllCanonical();
     observedCanonicalId = canonicalId;
     const canonicalRef = doc(firestore, "users", uid, "atsJobs", encodeURIComponent(canonicalId));
-    canonicalUnsub = onSnapshot(canonicalRef, (snapshot) => {
+    canonicalUnsub = registerSnapshot(() => onSnapshot(canonicalRef, (snapshot) => {
       if (disposed) return;
       const ids = snapshot.exists() && Array.isArray(snapshot.data().linkedInPostingIds)
         ? snapshot.data().linkedInPostingIds.slice(0, MAX_REACTIVE_LINKED_POSTINGS) : [];
@@ -224,19 +235,21 @@ export function subscribeToResolvedApplicationStatus(
         reportListenerError,
       ));
       void refresh();
-    }, reportListenerError);
-    metadataUnsub = onSnapshot(query(
+    }, reportListenerError));
+    metadataUnsub = registerSnapshot(() => onSnapshot(query(
       collection(firestore, "users", uid, "applications"), where("atsJobId", "==", canonicalId), limit(100)
-    ), () => { void refresh(); }, reportListenerError);
+    ), () => { void refresh(); }, reportListenerError));
   };
-  const directUnsub = onSnapshot(
+  // Start the explicit Lite-backed resolution even if the full-SDK listener
+  // transport is unavailable in the MV3 service worker.
+  void refresh();
+  directUnsub = registerSnapshot(() => onSnapshot(
     doc(firestore, "users", uid, "applications", getApplicationDocId(job.source, job.externalJobId)),
     () => { void refresh(); }, reportListenerError,
-  );
-  const reverseUnsub = job.source === "linkedin"
-    ? onSnapshot(query(collection(firestore, "users", uid, "atsJobs"), where("linkedInPostingIds", "array-contains", job.externalJobId), limit(25)), () => { void refresh(); }, reportListenerError)
+  ));
+  reverseUnsub = job.source === "linkedin"
+    ? registerSnapshot(() => onSnapshot(query(collection(firestore, "users", uid, "atsJobs"), where("linkedInPostingIds", "array-contains", job.externalJobId), limit(25)), () => { void refresh(); }, reportListenerError))
     : null;
-  void refresh();
   return {
     dispose() {
       if (disposed) return;

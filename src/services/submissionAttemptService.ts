@@ -56,6 +56,7 @@ export async function createSubmissionAttempt(
 ): Promise<string> {
   const firestore = requireDb(uid);
   const identity = parseAtsJobId(input.atsJobId);
+  if (identity.provider !== "greenhouse") throw new Error("Submission attempts support Greenhouse identities only.");
   if (input.attemptId) assertAttemptId(input.attemptId);
   const ref = input.attemptId
     ? doc(firestore, "users", uid, "submissionAttempts", input.attemptId)

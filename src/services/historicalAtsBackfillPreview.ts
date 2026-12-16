@@ -2,7 +2,7 @@ import { collection, getDocs } from "firebase/firestore/lite";
 import { profileDb } from "../firebase/firestore";
 import { ApplicationDocument } from "../types/application";
 import { AtsJob, parseAtsJobId } from "../types/ats";
-import { detectGreenhouseJob } from "../content/greenhouse/greenhouseDetection";
+import { detectAtsJob } from "../content/atsDetection";
 
 export type HistoricalAtsClassification = "VERIFIED" | "RECOVERABLE_FROM_METADATA" | "RECOVERABLE_FROM_ATS_URL" | "RECOVERABLE_FROM_ASSOCIATION" | "CONFLICT" | "MALFORMED" | "UNRESOLVED" | "NOT_APPLICABLE";
 export interface HistoricalAtsPreviewItem {
@@ -15,7 +15,7 @@ export interface HistoricalAtsPreview { totalApplications: number; historicalLin
 const categories: HistoricalAtsClassification[] = ["VERIFIED", "RECOVERABLE_FROM_METADATA", "RECOVERABLE_FROM_ATS_URL", "RECOVERABLE_FROM_ASSOCIATION", "CONFLICT", "MALFORMED", "UNRESOLVED", "NOT_APPLICABLE"];
 const emptyCounts = (): Record<HistoricalAtsClassification, number> => Object.fromEntries(categories.map((category) => [category, 0])) as Record<HistoricalAtsClassification, number>;
 function validId(value: unknown): string | null { try { return typeof value === "string" ? parseAtsJobId(value).canonicalId : null; } catch { return null; } }
-function validUrl(value: unknown): string | null { return typeof value === "string" ? detectGreenhouseJob(value)?.identity.canonicalId || null : null; }
+function validUrl(value: unknown): string | null { return typeof value === "string" ? detectAtsJob(value)?.identity.canonicalId || null : null; }
 
 export function classifyHistoricalAtsRecords(applications: ApplicationDocument[], associations: Array<{ documentId: string; data: AtsJob }>): HistoricalAtsPreview {
   const byPosting = new Map<string, Set<string>>();
@@ -32,10 +32,10 @@ export function classifyHistoricalAtsRecords(applications: ApplicationDocument[]
     const all = new Set([metadata, url, ...associated].filter(Boolean) as string[]);
     let classification: HistoricalAtsClassification; let reason: string; let proposedAtsJobId: string | undefined;
     if (all.size > 1) { classification = "CONFLICT"; reason = "Reliable evidence identifies multiple canonical ATS jobs."; }
-    else if ((app.atsJobId && !metadata) || (app.atsUrl && !url) || (app.atsProvider && app.atsProvider !== "greenhouse")) { classification = "MALFORMED"; reason = "Stored ATS metadata is unsupported or invalid."; }
+    else if ((app.atsJobId && !metadata) || (app.atsUrl && !url) || (app.atsProvider && (!metadata || app.atsProvider !== parseAtsJobId(metadata).provider))) { classification = "MALFORMED"; reason = "Stored ATS metadata is unsupported or invalid."; }
     else if (metadata && associated.includes(metadata)) { classification = "VERIFIED"; proposedAtsJobId = metadata; reason = "Canonical metadata and posting association agree."; }
     else if (metadata) { classification = "RECOVERABLE_FROM_METADATA"; proposedAtsJobId = metadata; reason = "Valid canonical metadata needs association verification."; }
-    else if (url) { classification = "RECOVERABLE_FROM_ATS_URL"; proposedAtsJobId = url; reason = "Stored ATS URL passes strict Greenhouse validation."; }
+    else if (url) { classification = "RECOVERABLE_FROM_ATS_URL"; proposedAtsJobId = url; reason = "Stored ATS URL passes strict supported-provider validation."; }
     else if (associated.length === 1) { classification = "RECOVERABLE_FROM_ASSOCIATION"; proposedAtsJobId = associated[0]; reason = "Exact LinkedIn posting appears in a verified ATS association."; }
     else { classification = "UNRESOLVED"; reason = "No reliable persisted ATS evidence."; }
     return { documentId: app.documentId, linkedInPostingId: app.externalJobId, company: app.company, title: app.title, status: app.status, appliedAt: app.appliedAt, classification, proposedAtsJobId, evidence, reason };

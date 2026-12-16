@@ -14,7 +14,7 @@ import {
   LinkedInApplyStartedMessage,
   LinkedInAtsDiscoveredMessage,
 } from "./linkedinApplyDiscovery";
-import { extractLinkedInApplyDestination } from "./linkedinApplyDestination";
+import { extractAllowedRecruitmentRedirect, extractLinkedInApplyDestination } from "./linkedinApplyDestination";
 import { inspectLinkedInApplyDestination } from "./linkedinApplyDestination";
 import { assessProbePage } from "./historicalAtsBackfillProbe";
 
@@ -24,7 +24,7 @@ let lastJobId: string | null = null;
 let lastExtractedJob: Job | null = null;
 const preNavigationDiscoveries = new Set<string>();
 let destinationDiscoveryTimer: ReturnType<typeof setTimeout> | null = null;
-let dryRunProbe: { runId: string; documentId: string; requestedPostingId: string; firstStableKey?: string; firstStableAt?: number; reported?: boolean } | null = null;
+let dryRunProbe: { runId: string; documentId: string; requestedPostingId: string; firstStableKey?: string; firstStableAt?: number; reported?: boolean; redirectResolving?: boolean } | null = null;
 let probeTimeout: ReturnType<typeof setTimeout> | null = null;
 let discoveryInitializationComplete = false;
 let dryRunIsolation = false;
@@ -146,8 +146,29 @@ function reportDryRunProbe(assessment: ReturnType<typeof assessProbePage>): void
 function evaluateDryRunProbe(job: Job | null): void {
   if (!dryRunProbe || dryRunProbe.reported) return;
   const pane = getActiveDetailPane(document);
-  const assessment = assessProbePage(dryRunProbe.requestedPostingId, job, pane ? inspectLinkedInApplyDestination(pane) : { kind: "none" }, hasNativeAccessRestriction(document), hasNativeAppliedOnCompanySite(pane), hasNativeJobUnavailable(document), hasNativeClosedPosting(pane));
+  const inspection = pane ? inspectLinkedInApplyDestination(pane) : { kind: "none" } as const;
+  const assessment = assessProbePage(dryRunProbe.requestedPostingId, job, inspection, hasNativeAccessRestriction(document), hasNativeAppliedOnCompanySite(pane), hasNativeJobUnavailable(document), hasNativeClosedPosting(pane));
   if (!assessment) return;
+  if (assessment.outcome === "UNSUPPORTED_ATS" && pane && !dryRunProbe.redirectResolving) {
+    const redirectUrl = extractAllowedRecruitmentRedirect(pane);
+    if (redirectUrl) {
+      dryRunProbe.redirectResolving = true;
+      chrome.runtime.sendMessage({ type: "HISTORICAL_ATS_RESOLVE_REDIRECT", runId: dryRunProbe.runId, documentId: dryRunProbe.documentId, linkedInPostingId: dryRunProbe.requestedPostingId, redirectUrl }).then((response) => {
+        if (!dryRunProbe || dryRunProbe.reported || !job || job.externalJobId !== dryRunProbe.requestedPostingId) return;
+        if (response?.success && response.outcome === "resolved" && typeof response.atsJobId === "string" && typeof response.canonicalUrl === "string") {
+          reportDryRunProbe({ outcome: "VERIFIED_DESTINATION", observedPostingId: job.externalJobId, proposedAtsJobId: response.atsJobId, canonicalUrl: response.canonicalUrl, destinationSource: "NATIVE_APPLY", redirectDiagnostic: "resolved", reason: "The user-authorized allowlisted recruitment redirect resolved to a strict supported ATS destination." });
+        } else {
+          const redirectDiagnostic = response?.outcome === "permission_not_granted" || response?.outcome === "opaque_redirect" || response?.outcome === "unsupported_final_destination" || response?.outcome === "timeout_or_network_failure"
+            ? response.outcome : "resolver_not_invoked";
+          reportDryRunProbe({ ...assessment, redirectDiagnostic, reason: typeof response?.reason === "string" ? response.reason : assessment.reason });
+        }
+      }).catch(() => reportDryRunProbe({ ...assessment, redirectDiagnostic: "timeout_or_network_failure", reason: "The allowlisted recruitment redirect could not be resolved safely." }));
+      return;
+    }
+    if (assessment.unsupportedDestinationHostname === "grnh.se" || assessment.unsupportedDestinationHostname === "tnl2.jometer.com") {
+      return reportDryRunProbe({ ...assessment, redirectDiagnostic: "resolver_not_invoked", reason: "The allowlisted recruitment redirect was unavailable for safe resolution." });
+    }
+  }
   // A terminal restriction/mismatch is safe immediately. A destination needs
   // the same active posting + destination in two render passes to reject SPA
   // leftovers rather than relying on a fixed delay.

@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { Job } from "../types/job";
-import { Application } from "../types/application";
+import { Application, ApplicationStatus } from "../types/application";
 import {
   Briefcase,
   Building2,
@@ -24,6 +24,9 @@ interface JobCardProps {
   onRefresh: () => void;
   // Day 3 Application tracking state
   application: Application | null;
+  resolvedStatus?: ApplicationStatus;
+  resolvedAppliedAt?: Application["appliedAt"];
+  canonicalInherited?: boolean;
   applicationLoading: boolean;
   applicationError: string | null;
   isMutating: boolean;
@@ -58,6 +61,9 @@ export const JobCard: React.FC<JobCardProps> = ({
   isLinkedInPage,
   onRefresh,
   application,
+  resolvedStatus,
+  resolvedAppliedAt,
+  canonicalInherited = false,
   applicationLoading,
   applicationError,
   isMutating,
@@ -106,8 +112,8 @@ export const JobCard: React.FC<JobCardProps> = ({
     );
   }
 
-  const isTracked = isPopupApplicationTracked(application);
-  const currentStatus = application?.status || "applied";
+  const isTracked = isPopupApplicationTracked(application, canonicalInherited, resolvedStatus);
+  const currentStatus = resolvedStatus || application?.status || "applied";
   const statusLabel = getApplicationStatusLabel(currentStatus);
   const sourceLabel = job.source === "linkedin" ? "LinkedIn" : job.source === "greenhouse" ? "Greenhouse" : "Website";
 
@@ -277,9 +283,15 @@ export const JobCard: React.FC<JobCardProps> = ({
                   )}
                   <span>{statusLabel}</span>
                 </div>
-                <div className={`text-xs ${getStatusDateClasses()} font-medium mt-0.5`}>
-                  {formatApplicationDate(application?.appliedAt)}
-                </div>
+                {(resolvedAppliedAt || application?.appliedAt || !canonicalInherited) && (
+                  <div className={`text-xs ${getStatusDateClasses()} font-medium mt-0.5`}>
+                    {formatApplicationDate(resolvedAppliedAt ?? application?.appliedAt)}
+                  </div>
+                )}
+              </div>
+            ) : !canMutate ? (
+              <div className="text-sm font-semibold text-slate-600 mt-0.5">
+                Status could not be verified
               </div>
             ) : (
               <div className="text-sm font-semibold text-slate-700 mt-0.5">
@@ -293,7 +305,7 @@ export const JobCard: React.FC<JobCardProps> = ({
               <span className={`px-2 py-0.5 ${getStatusBadgeClasses()} text-[11px] font-semibold rounded-full border`}>
                 Tracked
               </span>
-            ) : (
+            ) : !canMutate ? null : (
               <span className="px-2 py-0.5 bg-slate-200/80 text-slate-600 text-[11px] font-medium rounded-full">
                 Not tracked
               </span>

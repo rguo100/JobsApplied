@@ -21,6 +21,10 @@ export interface Application {
   status: ApplicationStatus;
 
   appliedAt: Timestamp | null;
+  /** First status-transition response timestamps, absent on legacy records. */
+  firstResponseAt?: Timestamp | null;
+  interviewAt?: Timestamp | null;
+  rejectedAt?: Timestamp | null;
   createdAt: Timestamp;
   updatedAt: Timestamp;
 

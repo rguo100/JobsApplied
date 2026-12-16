@@ -56,6 +56,9 @@ function PopupContent() {
 
   // Day 3 Application tracking state
   const [application, setApplication] = useState<Application | null>(null);
+  const [resolvedStatus, setResolvedStatus] = useState<Application["status"] | undefined>();
+  const [resolvedAppliedAt, setResolvedAppliedAt] = useState<Application["appliedAt"] | undefined>();
+  const [canonicalInherited, setCanonicalInherited] = useState(false);
   const [applicationLoading, setApplicationLoading] = useState<boolean>(false);
   const [applicationError, setApplicationError] = useState<string | null>(null);
   const [isMutating, setIsMutating] = useState<boolean>(false);
@@ -208,12 +211,18 @@ function PopupContent() {
     // If unauthenticated or no job detected, clear application state immediately
     if (!user || !currentJob || !activeJobId) {
       setApplication(null);
+      setResolvedStatus(undefined);
+      setResolvedAppliedAt(undefined);
+      setCanonicalInherited(false);
       setApplicationLoading(false);
       return;
     }
 
     // Immediately show loading for new job and clear previous job's state to prevent leaks
     setApplication(null);
+    setResolvedStatus(undefined);
+    setResolvedAppliedAt(undefined);
+    setCanonicalInherited(false);
     setApplicationLoading(true);
 
     let isDisposed = false;
@@ -226,11 +235,35 @@ function PopupContent() {
         if (isDisposed || currentActiveJobIdRef.current !== activeJobId) {
           return;
         }
-        const updatedApp = resolution.kind === "direct" ? resolution.application : resolution.kind === "canonical" ? resolution.application || null : null;
-        setApplication(updatedApp);
         setCanMutateResolved(canTakeVisiblePostingAction(resolution));
         setApplicationLoading(false);
-        setApplicationError(null);
+        if (resolution.kind === "direct") {
+          setApplication(resolution.application);
+          setResolvedStatus(resolution.status);
+          setResolvedAppliedAt(resolution.appliedAt);
+          setCanonicalInherited(false);
+          setApplicationError(null);
+        } else if (resolution.kind === "canonical") {
+          setApplication(resolution.application ?? null);
+          setResolvedStatus(resolution.status);
+          setResolvedAppliedAt(resolution.appliedAt);
+          setCanonicalInherited(true);
+          setApplicationError(null);
+        } else if (resolution.kind === "not_found" || resolution.kind === "unresolved") {
+          setApplication(null);
+          setResolvedStatus(undefined);
+          setResolvedAppliedAt(undefined);
+          setCanonicalInherited(false);
+          setApplicationError(null);
+        } else {
+          setApplication(null);
+          setResolvedStatus(undefined);
+          setResolvedAppliedAt(undefined);
+          setCanonicalInherited(false);
+          setApplicationError(resolution.kind === "error"
+            ? "Could not load application status. Try again shortly."
+            : "Application status could not be verified because the identity or application records are incomplete or conflicting.");
+        }
       },
       (err) => {
         if (isDisposed || currentActiveJobIdRef.current !== activeJobId) {
@@ -238,6 +271,7 @@ function PopupContent() {
         }
         console.error("AppliedYet: Application read error:", err);
         setApplicationError(err.message || "Failed to load application status.");
+        setCanMutateResolved(false);
         setApplicationLoading(false);
       }
     );
@@ -536,6 +570,9 @@ function PopupContent() {
               isLinkedInPage={isLinkedInPage}
               onRefresh={fetchActiveTabJob}
               application={application}
+              resolvedStatus={resolvedStatus}
+              resolvedAppliedAt={resolvedAppliedAt}
+              canonicalInherited={canonicalInherited}
               applicationLoading={applicationLoading}
               applicationError={applicationError}
               isMutating={isMutating}

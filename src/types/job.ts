@@ -26,8 +26,8 @@ export type ExtensionMessage =
   | { type: "AUTH_STATE_RESPONSE"; isAuthenticated: boolean; uid?: string }
   | { type: "APPLICATION_SUBSCRIBE"; source: string; externalJobId: string }
   | { type: "APPLICATION_UNSUBSCRIBE"; source: string; externalJobId: string }
-  | { type: "APPLICATION_DATA"; source: string; externalJobId: string; application: Application | null; safeMutation?: boolean; resolutionKind?: string }
-  | { type: "APPLICATION_ERROR"; source: string; externalJobId: string; error: string }
+  | { type: "APPLICATION_DATA"; source: string; externalJobId: string; application: Application | null; safeMutation?: boolean; resolutionKind?: string; resolvedStatus?: Application["status"]; resolvedAppliedAt?: Application["appliedAt"]; canonicalInherited?: boolean }
+  | { type: "APPLICATION_ERROR"; source: string; externalJobId: string; error: string; resolutionKind?: string }
   | ({ type: "MARK_JOB_APPLIED"; job: Job } & MutationIdentity)
   | ({ type: "MARK_JOB_APPLIED_RESPONSE"; success: boolean; error?: string } & MutationIdentity)
   | ({ type: "DELETE_APPLICATION" } & MutationIdentity)

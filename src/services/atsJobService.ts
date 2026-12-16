@@ -14,7 +14,9 @@ import { profileDb } from "../firebase/firestore";
 import type { Firestore } from "firebase/firestore/lite";
 import {
   AtsJob,
+  getCanonicalAtsUrl,
   getAtsJobDocumentId,
+  isCanonicalAtsUrl,
   parseAtsJobId,
 } from "../types/ats";
 import { Application, ApplicationDocument, getApplicationDocId } from "../types/application";
@@ -84,7 +86,7 @@ function isCanonicalAtsJob(data: unknown, documentId: string, postingId?: string
       candidate.provider !== identity.provider ||
       candidate.boardToken !== identity.boardToken ||
       candidate.jobId !== identity.jobId ||
-      candidate.canonicalUrl !== `https://job-boards.greenhouse.io/${identity.boardToken}/jobs/${identity.jobId}` ||
+      typeof candidate.canonicalUrl !== "string" || !isCanonicalAtsUrl(identity, candidate.canonicalUrl) ||
       !Array.isArray(candidate.linkedInPostingIds)
     ) return false;
     return postingId === undefined || candidate.linkedInPostingIds.includes(postingId);
@@ -102,10 +104,10 @@ function isLinkedInApplicationForPosting(data: unknown, postingId: string): data
 function hasVerifiedCanonicalMetadata(data: unknown, atsJobId: string): data is Application {
   if (!data || typeof data !== "object") return false;
   const candidate = data as Partial<Application>;
-  return candidate.atsProvider === "greenhouse" &&
-    candidate.atsJobId === atsJobId &&
-    (candidate.source === "linkedin" || candidate.source === "greenhouse") &&
-    (candidate.source !== "greenhouse" || candidate.externalJobId === atsJobId);
+  try {
+    const identity = parseAtsJobId(atsJobId);
+    return candidate.atsProvider === identity.provider && candidate.atsJobId === identity.canonicalId && candidate.source === "linkedin";
+  } catch { return false; }
 }
 
 function applicationDocument(snapshot: { id: string; data: () => unknown }): ApplicationDocument {
@@ -118,6 +120,8 @@ export function createAtsJobUpsertPayload(
   timestamp: unknown
 ): Record<string, unknown> {
   const identity = parseAtsJobId(input.atsJobId);
+  const canonicalUrl = nonEmpty(input.canonicalUrl);
+  if (canonicalUrl && !isCanonicalAtsUrl(identity, canonicalUrl)) throw new Error("Canonical ATS URL does not match identity.");
   const incomingIds = uniquePostingIds(input.linkedInPostingIds);
   const existingIds = existing?.linkedInPostingIds || [];
 
@@ -126,7 +130,9 @@ export function createAtsJobUpsertPayload(
     provider: identity.provider,
     boardToken: identity.boardToken,
     jobId: identity.jobId,
-    canonicalUrl: nonEmpty(input.canonicalUrl) ?? existing?.canonicalUrl ?? "",
+    // Stable identity is authoritative. For career providers whose public URL
+    // includes a mutable descriptive slug, retain an already verified URL.
+    canonicalUrl: existing?.canonicalUrl ?? canonicalUrl ?? getCanonicalAtsUrl(identity),
     company: nonEmpty(input.company) ?? existing?.company ?? "",
     title: nonEmpty(input.title) ?? existing?.title ?? "",
     linkedInPostingIds: [...new Set([...existingIds, ...incomingIds])],
@@ -142,6 +148,25 @@ export async function getAtsJob(uid: string, atsJobId: string): Promise<AtsJob |
     doc(firestore, "users", uid, "atsJobs", identity.documentId)
   );
   return snapshot.exists() ? (snapshot.data() as AtsJob) : null;
+}
+
+/** Direct application read used by the MV3 status resolver. Firestore Lite
+ * keeps this lookup on the same fetch-compatible transport as ATS identity
+ * resolution while preserving the existing owner-scoped document path. */
+export async function getApplicationForStatusResolution(
+  uid: string,
+  source: string,
+  externalJobId: string,
+): Promise<Application | null> {
+  const firestore = requireDb(uid);
+  const snapshot = await getDoc(doc(
+    firestore,
+    "users",
+    uid,
+    "applications",
+    getApplicationDocId(source, externalJobId),
+  ));
+  return snapshot.exists() ? snapshot.data() as Application : null;
 }
 
 export async function upsertAtsJob(uid: string, input: AtsJobUpsertInput): Promise<void> {
@@ -240,9 +265,9 @@ export async function getCanonicalApplicationContext(
     if (directSnapshot.exists()) {
       const direct = directSnapshot.data();
       if (
-        direct.source === "greenhouse" &&
+        identity.provider === "greenhouse" && direct.source === "greenhouse" &&
         direct.externalJobId === identity.canonicalId &&
-        (!direct.atsJobId || (direct.atsProvider === "greenhouse" && direct.atsJobId === identity.canonicalId))
+        (!direct.atsJobId || (direct.atsProvider === identity.provider && direct.atsJobId === identity.canonicalId))
       ) {
         applications.set(directSnapshot.id, applicationDocument(directSnapshot));
       } else {
@@ -345,7 +370,7 @@ export async function persistVerifiedHistoricalLinkedInAssociation(uid: string, 
   let identity: ReturnType<typeof parseAtsJobId>;
   try {
     identity = parseAtsJobId(input.atsJobId);
-    if (input.canonicalUrl !== `https://job-boards.greenhouse.io/${identity.boardToken}/jobs/${identity.jobId}`) return "INVALID_EVIDENCE";
+    if (!isCanonicalAtsUrl(identity, input.canonicalUrl)) return "INVALID_EVIDENCE";
   } catch { return "INVALID_EVIDENCE"; }
   const firestore = requireDb(uid);
   const reverse = await resolveLinkedInPostingAtsIdentity(uid, input.linkedInPostingId);

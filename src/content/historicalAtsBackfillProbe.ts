@@ -1,4 +1,4 @@
-import type { HistoricalAtsProbeOutcome } from "../background/historicalAtsBackfillProbe";
+import type { HistoricalAtsProbeOutcome, HistoricalAtsRedirectDiagnostic } from "../background/historicalAtsBackfillProbe";
 import type { Job } from "../types/job";
 import type { LinkedInApplyDestinationInspection } from "./linkedinApplyDestination";
 
@@ -8,6 +8,10 @@ export interface ProbePageAssessment {
   proposedAtsJobId?: string;
   canonicalUrl?: string;
   destinationSource?: "NATIVE_APPLY" | "NATIVE_APPLIED_COMPANY_SITE" | "BOTH";
+  unsupportedDestinationHostname?: string;
+  unsupportedDestinationPath?: string;
+  unsupportedReason?: "unsupported_host" | "unsupported_url_format";
+  redirectDiagnostic?: HistoricalAtsRedirectDiagnostic;
   reason: string;
 }
 
@@ -32,8 +36,14 @@ export function assessProbePage(
   }
   if (!job) return null;
   if (destination.kind === "ambiguous") return { outcome: "AMBIGUOUS_DESTINATION", observedPostingId: job.externalJobId, reason: "Multiple incompatible external Apply destinations were found." };
-  if (destination.kind === "verified") return { outcome: "VERIFIED_DESTINATION", observedPostingId: job.externalJobId, proposedAtsJobId: destination.detection.identity.canonicalId, canonicalUrl: destination.detection.canonicalUrl, destinationSource: destination.source, reason: "Active posting and strict Greenhouse destination are stable." };
-  if (destination.kind === "unsupported") return { outcome: "UNSUPPORTED_ATS", observedPostingId: job.externalJobId, reason: "An external Apply destination is present but is not a supported Greenhouse job." };
+  if (destination.kind === "verified") return { outcome: "VERIFIED_DESTINATION", observedPostingId: job.externalJobId, proposedAtsJobId: destination.detection.identity.canonicalId, canonicalUrl: destination.detection.canonicalUrl, destinationSource: destination.source, reason: "Active posting and strict supported ATS destination are stable." };
+  if (destination.kind === "unsupported") return {
+    outcome: "UNSUPPORTED_ATS", observedPostingId: job.externalJobId,
+    unsupportedDestinationHostname: destination.diagnostic?.hostname,
+    unsupportedDestinationPath: destination.diagnostic?.path,
+    unsupportedReason: destination.diagnostic?.reason,
+    reason: destination.diagnostic?.reason === "unsupported_host" ? "The external Apply destination uses an unsupported ATS host." : "The external Apply destination has an unsupported URL format.",
+  };
   if (destination.kind === "easy_apply") return { outcome: "EASY_APPLY", observedPostingId: job.externalJobId, reason: "This posting exposes LinkedIn Easy Apply, not an external Apply destination." };
   if (destination.kind === "none" && nativeClosed) return { outcome: "JOB_CLOSED_NO_DESTINATION", observedPostingId: job.externalJobId, reason: "LinkedIn explicitly indicates that this posting is not currently accepting applications and exposes no external destination." };
   if (destination.kind === "none" && nativeAppliedOnCompanySite) return { outcome: "ALREADY_APPLIED_NO_DESTINATION", observedPostingId: job.externalJobId, reason: "LinkedIn explicitly indicates that this posting was applied to on the company site; no external destination is currently exposed." };

@@ -6,7 +6,7 @@ service cloud.firestore {
     }
 
     function validAtsProvider(value) {
-      return value == 'greenhouse';
+      return value in ['greenhouse', 'ashby', 'careerpuck', 'lever', 'career', 'workday'];
     }
 
     function validAttemptStatus(value) {
@@ -39,7 +39,53 @@ service cloud.firestore {
 
     function validCanonicalAtsId(value) {
       return value is string
+        && (value.matches('^greenhouse:[a-z0-9][a-z0-9_-]*:[0-9]+$')
+          || value.matches('^careerpuck:[a-z0-9][a-z0-9_-]*:[0-9]+$')
+          || value.matches('^ashby:[a-z0-9][a-z0-9_-]*:[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$')
+          || value.matches('^lever:[a-z0-9][a-z0-9_-]*:[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$')
+          || value.matches('^career:(stripe|instacart):[0-9]+$')
+          || value.matches('^workday:[a-z0-9][a-z0-9_-]*-wd[0-9]+-[a-z0-9][a-z0-9_-]*:jobreq-[0-9]+$'));
+    }
+
+    // Application Memory and submission verification intentionally remain
+    // Greenhouse-only even though atsJobs supports additional providers.
+    function validGreenhouseCanonicalAtsId(value) {
+      return value is string
         && value.matches('^greenhouse:[a-z0-9][a-z0-9_-]*:[0-9]+$');
+    }
+
+    function validAtsAssociation(data, atsJobDocumentId) {
+      return validAtsProvider(data.provider)
+        && data.boardToken is string && data.boardToken.matches('^[a-z0-9][a-z0-9_-]*$')
+        && data.jobId is string
+        && validCanonicalAtsId(data.atsJobId)
+        && atsJobDocumentId == data.provider + '%3A' + data.boardToken + '%3A' + data.jobId
+        && ((data.provider == 'greenhouse' && data.jobId.matches('^[0-9]+$')
+              && data.atsJobId == 'greenhouse:' + data.boardToken + ':' + data.jobId
+              && data.canonicalUrl == 'https://job-boards.greenhouse.io/' + data.boardToken + '/jobs/' + data.jobId)
+          || (data.provider == 'careerpuck' && data.jobId.matches('^[0-9]+$')
+              && data.atsJobId == 'careerpuck:' + data.boardToken + ':' + data.jobId
+              && data.canonicalUrl == 'https://app.careerpuck.com/job-board/' + data.boardToken + '/job/' + data.jobId)
+          || (data.provider == 'ashby' && data.jobId.matches('^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$')
+              && data.atsJobId == 'ashby:' + data.boardToken + ':' + data.jobId
+              && data.canonicalUrl == 'https://jobs.ashbyhq.com/' + data.boardToken + '/' + data.jobId)
+          || (data.provider == 'lever' && data.jobId.matches('^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$')
+              && data.atsJobId == 'lever:' + data.boardToken + ':' + data.jobId
+              && data.canonicalUrl == 'https://jobs.lever.co/' + data.boardToken + '/' + data.jobId)
+          || (data.provider == 'career' && data.boardToken == 'instacart' && data.jobId.matches('^[0-9]+$')
+              && data.atsJobId == 'career:instacart:' + data.jobId
+              && data.canonicalUrl == 'https://instacart.careers/job/?gh_jid=' + data.jobId)
+          || (data.provider == 'career' && data.boardToken == 'stripe' && data.jobId.matches('^[0-9]+$')
+              && data.atsJobId == 'career:stripe:' + data.jobId
+              && data.canonicalUrl.matches('^https://stripe\\.com/careers/listing/[a-z0-9-]+/' + data.jobId + '/?$'))
+          // Workday's public URL includes descriptive location/title segments.
+          // The client parser verifies their relationship to this identity;
+          // Rules additionally restrict it to a HTTPS Workday job URL and
+          // the stable requisition suffix.
+          || (data.provider == 'workday' && data.boardToken.matches('^[a-z0-9][a-z0-9_-]*-wd[0-9]+-[a-z0-9][a-z0-9_-]*$')
+              && data.jobId.matches('^jobreq-[0-9]+$')
+              && data.atsJobId == 'workday:' + data.boardToken + ':' + data.jobId
+              && data.canonicalUrl.matches('^https://[a-z0-9][a-z0-9_-]*\\.wd[0-9]+\\.myworkdayjobs\\.com/.+/job/.+_JOBREQ-[0-9]+$')));
     }
 
     function validUserConfirmationTransition() {
@@ -131,7 +177,7 @@ service cloud.firestore {
           'answers', 'resume', 'createdAt', 'updatedAt'
         ])
         && data.schemaVersion == 1
-        && validCanonicalAtsId(data.atsJobId)
+        && validGreenhouseCanonicalAtsId(data.atsJobId)
         && data.provider == 'greenhouse'
         && data.canonicalUrl is string && data.canonicalUrl.size() > 0 && data.canonicalUrl.size() <= 2048
         && data.status == 'draft'
@@ -151,7 +197,7 @@ service cloud.firestore {
           'boardToken', 'jobId', 'status', 'resume', 'createdAt', 'updatedAt'
         ])
         && data.schemaVersion == 2
-        && validCanonicalAtsId(data.atsJobId)
+        && validGreenhouseCanonicalAtsId(data.atsJobId)
         && data.atsJobDocumentId == atsJobDocumentId
         && atsJobDocumentId.matches('^greenhouse%3A[a-z0-9][a-z0-9_-]*%3A[0-9]+$')
         && data.provider == 'greenhouse'
@@ -176,7 +222,7 @@ service cloud.firestore {
           'revision', 'createdAt', 'updatedAt'
         ])
         && data.schemaVersion == 1
-        && validCanonicalAtsId(data.atsJobId)
+        && validGreenhouseCanonicalAtsId(data.atsJobId)
         && data.fieldKey is string && data.fieldKey.size() > 0 && data.fieldKey.size() <= 128
         && data.fieldKey.matches('^[a-z0-9]+(_[a-z0-9]+)*$')
         && !data.fieldKey.matches('.*(password|passcode|secret|government|social_security|ssn|sin|date_of_birth|dob|demographic|ethnicity|race|gender|disability|veteran|medical|health|eeo|work_authorization|sponsor|salary|compensation).*')
@@ -225,11 +271,8 @@ service cloud.firestore {
           'atsJobId', 'provider', 'boardToken', 'jobId', 'canonicalUrl',
           'company', 'title', 'linkedInPostingIds', 'createdAt', 'updatedAt'
         ])
-        && validCanonicalAtsId(request.resource.data.atsJobId)
-        && validAtsProvider(request.resource.data.provider)
-        && request.resource.data.boardToken is string
-        && request.resource.data.jobId is string
         && request.resource.data.canonicalUrl is string
+        && validAtsAssociation(request.resource.data, atsJobDocumentId)
         && request.resource.data.company is string
         && request.resource.data.title is string
         && request.resource.data.linkedInPostingIds is list
@@ -246,6 +289,7 @@ service cloud.firestore {
         && request.resource.data.jobId == resource.data.jobId
         && request.resource.data.createdAt == resource.data.createdAt
         && request.resource.data.canonicalUrl is string
+        && validAtsAssociation(request.resource.data, atsJobDocumentId)
         && request.resource.data.company is string
         && request.resource.data.title is string
         && request.resource.data.linkedInPostingIds is list
@@ -268,7 +312,7 @@ service cloud.firestore {
           'createdAt', 'updatedAt'
         ])
         && request.resource.data.attemptId == attemptId
-        && validCanonicalAtsId(request.resource.data.atsJobId)
+        && validGreenhouseCanonicalAtsId(request.resource.data.atsJobId)
         && request.resource.data.linkedInPostingIds is list
         && request.resource.data.status == 'pending'
         && validAttemptOutcome(request.resource.data)

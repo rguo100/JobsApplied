@@ -8,6 +8,8 @@ let preview = classifyHistoricalAtsRecords([app("1", { atsJobId: id, atsProvider
 assert.equal(preview.items[0].classification, "VERIFIED");
 preview = classifyHistoricalAtsRecords([app("2", { atsUrl: "https://job-boards.greenhouse.io/affirm/jobs/8040753003?gh_src=x" })], []);
 assert.equal(preview.items[0].classification, "RECOVERABLE_FROM_ATS_URL");
+preview = classifyHistoricalAtsRecords([app("ashby", { atsUrl: "https://jobs.ashbyhq.com/baseten/fb886b59-fdc3-4315-a9b3-c49808bcd2ce/application" })], []);
+assert.equal(preview.items[0].classification, "RECOVERABLE_FROM_ATS_URL");
 preview = classifyHistoricalAtsRecords([app("3")], [association("3")]);
 assert.equal(preview.items[0].classification, "RECOVERABLE_FROM_ASSOCIATION");
 preview = classifyHistoricalAtsRecords([app("4", { atsJobId: id, atsProvider: "greenhouse", atsUrl: "https://job-boards.greenhouse.io/affirm/jobs/999" })], []);

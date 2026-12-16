@@ -118,7 +118,11 @@ export class WidgetManager {
     }
 
     if (msg.type === "APPLICATION_DATA") {
-      const trackingState = deriveApplicationTrackingState(msg.application);
+      const trackingState = deriveApplicationTrackingState(msg.application, {
+        status: msg.resolvedStatus,
+        appliedAt: msg.resolvedAppliedAt,
+        canonicalInherited: msg.canonicalInherited,
+      });
       this.widget?.setState({
         ...trackingState,
         canMutate: msg.safeMutation !== false,

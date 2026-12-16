@@ -3,7 +3,6 @@ import {
   doc,
   getDoc,
   setDoc,
-  updateDoc,
   deleteDoc,
   onSnapshot,
   serverTimestamp,
@@ -14,7 +13,7 @@ import { isFirebaseConfigured } from "../firebase/appConfig";
 import { db } from "../firebase/firestore";
 import { Application, ApplicationDocument, ApplicationStatus, getApplicationDocId } from "../types/application";
 import type { Job } from "../types/job";
-import { createApplicationStatusUpdate } from "./applicationStatusUpdate";
+import { updateApplicationStatusTransaction } from "./applicationStatusTransaction";
 import { createApplicationSavePayload } from "./applicationSavePayload";
 import { resolveLinkedInPostingAtsIdentity, upsertAtsJob } from "./atsJobService";
 import { confirmSubmissionAttempt, createSubmissionAttempt } from "./submissionAttemptService";
@@ -320,12 +319,7 @@ export async function updateApplicationStatus(
 
   try {
     const docRef = getApplicationDocRef(uid, source, externalJobId);
-    const updates: WithFieldValue<Partial<Application>> = createApplicationStatusUpdate(
-      status,
-      serverTimestamp()
-    );
-
-    await updateDoc(docRef, updates as Record<string, unknown>);
+    await updateApplicationStatusAtRef(docRef, status);
   } catch (error) {
     console.error("AppliedYet: Failed to update application status:", error);
     throw error;
@@ -343,11 +337,15 @@ export async function updateApplicationStatusByDocumentId(
   }
 
   const docRef = getApplicationDocumentIdRef(uid, documentId);
-  const updates: WithFieldValue<Partial<Application>> = createApplicationStatusUpdate(
-    status,
-    serverTimestamp()
-  );
-  await updateDoc(docRef, updates as Record<string, unknown>);
+  await updateApplicationStatusAtRef(docRef, status);
+}
+
+async function updateApplicationStatusAtRef(
+  docRef: ReturnType<typeof getApplicationDocRef>,
+  status: ApplicationStatus,
+): Promise<void> {
+  if (!db) throw new Error("Firestore is not initialized.");
+  await updateApplicationStatusTransaction(db, docRef, status);
 }
 
 /**

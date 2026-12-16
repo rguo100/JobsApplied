@@ -2,6 +2,8 @@ import React, { useState, useEffect, useCallback, useMemo } from "react";
 import { useWebAuth } from "../context/WebAuthContext";
 import { Header } from "./Header";
 import { SummaryCards } from "./SummaryCards";
+import { ConversionAnalytics } from "./ConversionAnalytics";
+import { AnalyticsDashboard } from "./AnalyticsDashboard";
 import { FilterBar } from "./FilterBar";
 import { ApplicationTable } from "./ApplicationTable";
 import { DeleteConfirmModal } from "./DeleteConfirmModal";
@@ -22,6 +24,7 @@ import {
   PendingDelete,
 } from "./dashboardLifecycle";
 import {
+  ApplicationDateFilter,
   SortOption,
   calculateSummaryCounts,
   deduplicateVerifiedAtsApplications,
@@ -31,6 +34,7 @@ import {
 } from "./utils/dashboardFilter";
 import { HistoricalAtsPreview, HistoricalAtsClassification, previewHistoricalAtsBackfill } from "../services/historicalAtsBackfillPreview";
 import { HISTORICAL_ATS_PROBE_MAX_ITEMS, type HistoricalAtsProbeRequest, type HistoricalAtsProbeRun } from "../background/historicalAtsBackfillProbe";
+import { getFilteredApplicationConversionAnalytics } from "./utils/conversionAnalytics";
 
 const SHOW_BACKFILL_PREVIEW = import.meta.env.DEV;
 const SHOW_BACKFILL_POC = __APPLIEDYET_HISTORICAL_POC__ && typeof chrome !== "undefined" && location.pathname.endsWith("backfill-poc.html");
@@ -71,6 +75,8 @@ export const DashboardApp: React.FC = () => {
   const [statusFilter, setStatusFilter] = useState<ApplicationStatus | "all">("all");
   const [companyFilter, setCompanyFilter] = useState<string>("all");
   const [sortBy, setSortBy] = useState<SortOption>("newest");
+  const [dateFilter, setDateFilter] = useState<ApplicationDateFilter>({ preset: "all_time", from: "", to: "" });
+  const [activeView, setActiveView] = useState<"applications" | "analytics">("applications");
 
   const currentUid = user?.uid ?? null;
   const visibleDashboardData = getDashboardDataForUid(dashboardData, currentUid);
@@ -87,6 +93,12 @@ export const DashboardApp: React.FC = () => {
     return calculateSummaryCounts(applications);
   }, [applications]);
 
+  const conversionAnalytics = useMemo(() => getFilteredApplicationConversionAnalytics(applications, {
+    searchQuery,
+    companyFilter,
+    dateFilter,
+  }), [applications, searchQuery, companyFilter, dateFilter]);
+
   // Unique companies dynamically extracted and sorted alphabetically
   const uniqueCompanies = useMemo(() => {
     return extractUniqueCompanies(applications);
@@ -99,14 +111,16 @@ export const DashboardApp: React.FC = () => {
       statusFilter,
       companyFilter,
       sortBy,
+      dateFilter,
     });
-  }, [applications, searchQuery, statusFilter, companyFilter, sortBy]);
+  }, [applications, searchQuery, statusFilter, companyFilter, sortBy, dateFilter]);
 
   const handleClearFilters = useCallback(() => {
     setSearchQuery("");
     setStatusFilter("all");
     setCompanyFilter("all");
     setSortBy("newest");
+    setDateFilter({ preset: "all_time", from: "", to: "" });
   }, []);
 
   const handleRetry = useCallback(() => {
@@ -227,6 +241,12 @@ export const DashboardApp: React.FC = () => {
     if (!selectedProbeItems.length || selectedProbeItems.length > HISTORICAL_ATS_PROBE_MAX_ITEMS) return;
     setProbeError(null);
     try {
+      // This click is the only authorization for the isolated runner to
+      // resolve the two reviewed recruitment short-link hosts. Denial does
+      // not block ordinary, request-free destination discovery.
+      if (chrome.permissions?.request) {
+        await new Promise<void>((resolve) => chrome.permissions.request({ origins: ["https://grnh.se/*", "https://tnl2.jometer.com/*"] }, () => resolve()));
+      }
       const response = await probeMessage<{ success: boolean; run?: HistoricalAtsProbeRun; error?: string }>({ type: "HISTORICAL_ATS_PROBE_START", items: selectedProbeItems });
       if (!response.success || !response.run) throw new Error(response.error || "Could not start the dry run.");
       setProbeRun(response.run);
@@ -245,7 +265,9 @@ export const DashboardApp: React.FC = () => {
       applicationDocumentId: result.documentId, company: result.company || null, title: result.title || null,
       requestedLinkedInPostingId: result.linkedInPostingId, observedLinkedInPostingId: result.observedPostingId || null,
       outcome: result.outcome, proposedCanonicalAtsId: result.proposedAtsJobId || null,
-      normalizedCanonicalAtsUrl: result.canonicalUrl || null, destinationSource: result.destinationSource || null, reason: result.reason, processingDurationMs: result.durationMs ?? null,
+      normalizedCanonicalAtsUrl: result.canonicalUrl || null, destinationSource: result.destinationSource || null,
+      unsupportedDestinationHostname: result.unsupportedDestinationHostname || null, unsupportedDestinationPath: result.unsupportedDestinationPath || null,
+      unsupportedReason: result.unsupportedReason || null, redirectDiagnostic: result.redirectDiagnostic || null, reason: result.reason, processingDurationMs: result.durationMs ?? null,
     })), null, 2));
   };
   const verifiedProbeResults = useMemo(() => (probeRun?.results || []).filter((result) =>
@@ -299,11 +321,15 @@ export const DashboardApp: React.FC = () => {
       .then((response) => setProcessedProbeDocumentIds(response.success && Array.isArray(response.documentIds) ? response.documentIds : []))
       .catch(() => setProcessedProbeDocumentIds([]));
   }, []);
+  // The background ledger is authoritative for retry eligibility. In
+  // particular, a restored completed run may contain UNSUPPORTED_ATS results
+  // from an older detector version that are deliberately retryable now.
   useEffect(() => {
-    if (!probeRun) return;
-    const processed = probeRun.results.filter((result) => result.outcome !== "CANCELLED" && result.outcome !== "VERIFIED_DESTINATION").map((result) => result.documentId);
-    if (processed.length) setProcessedProbeDocumentIds((current) => [...new Set([...current, ...processed])]);
-  }, [probeRun]);
+    if (!SHOW_BACKFILL_POC || !probeRun) return;
+    void probeMessage<{ success: boolean; documentIds?: string[] }>({ type: "HISTORICAL_ATS_PROBE_LEDGER" })
+      .then((response) => setProcessedProbeDocumentIds(response.success && Array.isArray(response.documentIds) ? response.documentIds : []))
+      .catch(() => undefined);
+  }, [probeRun?.runId, probeRun?.results.length]);
   useEffect(() => {
     if (!SHOW_BACKFILL_POC || !probeRun || ["STOPPED", "BLOCKED", "COMPLETED", "PAUSED"].includes(probeRun.lifecycle)) return;
     const timer = window.setInterval(() => {
@@ -409,10 +435,25 @@ export const DashboardApp: React.FC = () => {
       <Header user={user} onSignOut={signOutUser} />
 
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8">
-        {/* Top Summary Cards with all 5 counts */}
-        <SummaryCards counts={summaryCounts} />
+        <nav aria-label="Dashboard views" className="mb-6 flex gap-2 border-b border-gray-200">
+          {(["applications", "analytics"] as const).map((view) => (
+            <button
+              key={view}
+              type="button"
+              aria-current={activeView === view ? "page" : undefined}
+              onClick={() => setActiveView(view)}
+              className={`border-b-2 px-4 py-2.5 text-sm font-semibold capitalize transition ${activeView === view ? "border-violet-600 text-violet-700" : "border-transparent text-gray-500 hover:text-gray-800"}`}
+            >{view === "applications" ? "Applications" : "Analytics"}</button>
+          ))}
+        </nav>
 
-        {(SHOW_BACKFILL_PREVIEW || SHOW_BACKFILL_POC) && <section className="mt-6 rounded-xl border border-violet-200 bg-white p-5 shadow-xs">
+        {activeView === "applications" && <>
+          {/* Existing Applications view statistics remain unfiltered. */}
+          <SummaryCards counts={summaryCounts} />
+          <ConversionAnalytics analytics={conversionAnalytics} />
+        </>}
+
+        {activeView === "applications" && (SHOW_BACKFILL_PREVIEW || SHOW_BACKFILL_POC) && <section className="mt-6 rounded-xl border border-violet-200 bg-white p-5 shadow-xs">
           <div className="flex items-center justify-between gap-3"><div><h2 className="text-sm font-semibold text-slate-900">Historical ATS Identity Backfill</h2><p className="mt-1 text-xs text-slate-500">Development-only, read-only preview. No records are changed.</p></div><button type="button" disabled={backfillLoading} onClick={runBackfillPreview} className="rounded-lg bg-violet-600 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50">{backfillLoading ? "Previewing…" : "Preview Historical ATS Backfill"}</button></div>
           {backfillError && <p className="mt-3 text-xs text-rose-700">{backfillError}</p>}
           {backfillPreview && <div className="mt-4">
@@ -435,7 +476,7 @@ export const DashboardApp: React.FC = () => {
                 <span>State: <strong>{probeLifecycle}</strong></span><span>Total: {probeProgress.total}</span><span>Processed: {probeProgress.processed}</span><span>Verified: {probeProgress.verified}</span><span>Unresolved: {probeProgress.unresolved}</span><span>Conflicts: {probeProgress.conflicts}</span><span>Remaining: {probeProgress.remaining}</span><span>Current: {probeProgress.current ? `${probeProgress.current.company || "N/A"} · ${probeProgress.current.title || probeProgress.current.linkedInPostingId}` : "N/A"}</span>
               </div>
               {probeError && <p className="mt-2 text-rose-700">{probeError}</p>}
-              {probeRun?.results.length ? <div className="mt-3 max-h-64 overflow-auto"><table className="w-full text-left text-xs"><thead><tr><th>Application</th><th>Company / title</th><th>Requested / observed</th><th>Outcome</th><th>ATS evidence</th><th>Source</th><th>Duration</th><th>Reason</th></tr></thead><tbody>{probeRun.results.map((result) => <tr key={result.documentId} className="border-t"><td>{result.documentId}</td><td>{result.company || "N/A"} · {result.title || "N/A"}</td><td>{result.linkedInPostingId} / {result.observedPostingId || "N/A"}</td><td>{result.outcome}</td><td>{result.proposedAtsJobId || "N/A"}<br />{result.canonicalUrl || "N/A"}</td><td>{result.destinationSource || "N/A"}</td><td>{result.durationMs === undefined ? "N/A" : `${result.durationMs} ms`}</td><td>{result.reason}</td></tr>)}</tbody></table></div> : null}
+              {probeRun?.results.length ? <div className="mt-3 max-h-64 overflow-auto"><table className="w-full text-left text-xs"><thead><tr><th>Application</th><th>Company / title</th><th>Requested / observed</th><th>Outcome</th><th>ATS evidence</th><th>Source</th><th>Redirect</th><th>Duration</th><th>Reason</th></tr></thead><tbody>{probeRun.results.map((result) => <tr key={result.documentId} className="border-t"><td>{result.documentId}</td><td>{result.company || "N/A"} · {result.title || "N/A"}</td><td>{result.linkedInPostingId} / {result.observedPostingId || "N/A"}</td><td>{result.outcome}</td><td>{result.proposedAtsJobId || "N/A"}<br />{result.canonicalUrl || "N/A"}</td><td>{result.destinationSource || "N/A"}</td><td>{result.redirectDiagnostic || "N/A"}</td><td>{result.durationMs === undefined ? "N/A" : `${result.durationMs} ms`}</td><td>{result.reason}</td></tr>)}</tbody></table></div> : null}
               {verifiedProbeResults.length ? <div className="mt-3 rounded border border-violet-200 bg-violet-50 p-3 text-violet-950"><p>{verifiedProbeResults.length} verified association{verifiedProbeResults.length === 1 ? "" : "s"} from this run are eligible. Statuses, applied dates, and original application documents will be preserved.</p><button type="button" disabled={probeIsRunning || backfillPersistenceLoading} onClick={() => void persistVerifiedBackfill()} className="mt-2 rounded bg-violet-700 px-3 py-2 font-semibold text-white disabled:opacity-50">{backfillPersistenceLoading ? "Applying…" : `Apply Verified Backfill (${verifiedProbeResults.length})`}</button></div> : null}
               {backfillPersistenceError && <p className="mt-2 text-rose-700">{backfillPersistenceError}</p>}
               {backfillPersistenceResults.length ? <p className="mt-2 text-slate-700">Persistence results: {backfillPersistenceResults.map((result) => `${result.documentId}: ${result.outcome}`).join("; ")}</p> : null}
@@ -445,7 +486,18 @@ export const DashboardApp: React.FC = () => {
         </section>}
 
         {/* Content Area */}
-        {dataLoading ? (
+        {activeView === "analytics" ? (
+          dataLoading ? (
+            <div className="rounded-xl border border-gray-200 bg-white p-16 text-center shadow-xs">
+              <Loader2 className="mx-auto mb-3 h-6 w-6 animate-spin text-violet-600" />
+              <p className="text-sm font-medium text-gray-600">Loading applications...</p>
+            </div>
+          ) : syncError ? (
+            <EmptyState type="error" error={syncError} onRetry={handleRetry} />
+          ) : (
+            <AnalyticsDashboard applications={applications} />
+          )
+        ) : dataLoading ? (
           <div className="bg-white rounded-xl border border-gray-200 p-16 text-center shadow-xs">
             <Loader2 className="w-6 h-6 text-violet-600 animate-spin mx-auto mb-3" />
             <p className="text-sm font-medium text-gray-600">
@@ -466,6 +518,8 @@ export const DashboardApp: React.FC = () => {
               onStatusChange={setStatusFilter}
               companyFilter={companyFilter}
               onCompanyChange={setCompanyFilter}
+              dateFilter={dateFilter}
+              onDateFilterChange={setDateFilter}
               sortBy={sortBy}
               onSortChange={setSortBy}
               companies={uniqueCompanies}
