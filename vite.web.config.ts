@@ -7,6 +7,11 @@ import { defineConfig } from 'vite';
 export default defineConfig(() => {
   return {
     base: './',
+    // The Hosting bundle must never enable the extension-only historical PoC.
+    // This constant also lets Rollup remove the development-only code paths.
+    define: {
+      __APPLIEDYET_HISTORICAL_POC__: 'false',
+    },
     // The Dashboard has no public static assets of its own. Do not copy the
     // extension manifest into the Hosting release.
     publicDir: false as const,
