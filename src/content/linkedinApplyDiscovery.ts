@@ -5,13 +5,6 @@ export interface LinkedInApplyStartedMessage {
   job: Job;
 }
 
-export interface LinkedInAtsDiscoveredMessage {
-  type: "LINKEDIN_ATS_DISCOVERED";
-  job: Job;
-  atsJobId: string;
-  canonicalUrl: string;
-}
-
 export interface ExternalApplyClassification {
   matches: boolean;
   reason: "no-action" | "not-apply" | "easy-apply" | "missing-external-marker" | "external-apply";

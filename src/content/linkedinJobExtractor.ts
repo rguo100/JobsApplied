@@ -75,6 +75,31 @@ export function getActiveDetailPane(doc: Document = document): Element | null {
   return null;
 }
 
+/** Returns posting IDs explicitly exposed by the active detail header, without
+ * collecting IDs from recommendation cards elsewhere in the pane. */
+export function getActiveDetailPanePostingIds(pane: Element): string[] {
+  const roots = [
+    ...(pane.matches("[data-job-id], [data-entity-urn], [data-occludable-job-id]") ? [pane] : []),
+    ...Array.from(pane.querySelectorAll(
+      ".job-details-jobs-unified-top-card, .jobs-unified-top-card, .top-card-layout, .job-details-jobs-unified-top-card__container, [data-occludable-job-id]",
+    )),
+  ];
+  const ids = new Set<string>();
+  const add = (value: string | null) => {
+    const match = value?.match(/(?:jobs\/view\/|jobPosting:|\b)(\d{6,})/i);
+    if (match?.[1]) ids.add(match[1]);
+  };
+  for (const root of roots) {
+    add(root.getAttribute("data-job-id"));
+    add(root.getAttribute("data-entity-urn"));
+    add(root.getAttribute("data-occludable-job-id"));
+    for (const anchor of root.querySelectorAll("a[href*='/jobs/view/']")) {
+      try { add(new URL((anchor as HTMLAnchorElement).href, "https://www.linkedin.com").pathname); } catch { /* ignore malformed link */ }
+    }
+  }
+  return [...ids];
+}
+
 /** True only when getActiveDetailPane had to use its final, page-wide main fallback. */
 export function isBroadMainDetailPane(element: Element): boolean {
   return (

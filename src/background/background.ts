@@ -14,10 +14,12 @@ import {
   invalidateSubscriptions,
   isCurrentSubscription,
 } from "./subscriptionGeneration";
-import { linkLinkedInPostingToAtsJob, persistVerifiedHistoricalLinkedInAssociation } from "../services/atsJobService";
+import { persistVerifiedHistoricalLinkedInAssociation } from "../services/atsJobService";
 import { isCanonicalAtsUrl, parseAtsJobId } from "../types/ats";
-import type { LinkedInApplyStartedMessage, LinkedInAtsDiscoveredMessage } from "../content/linkedinApplyDiscovery";
+import type { LinkedInApplyStartedMessage } from "../content/linkedinApplyDiscovery";
 import { detectAtsJob } from "../content/atsDetection";
+import { verifiedSubscriptionCanonicalUrl } from "./subscriptionCanonicalEvidence";
+
 import type {
   GreenhouseAssociationResponse,
   GreenhouseConfirmLinkMessage,
@@ -50,6 +52,42 @@ import {
   isValidProbeRequest,
 } from "./historicalAtsBackfillProbe";
 import { resolveRecruitmentRedirect } from "./recruitmentRedirectResolver";
+import { FirestoreQuotaGate, FIRESTORE_QUOTA_COOLDOWN_MS, firebaseErrorCode } from "./firestoreQuotaGate";
+
+const firestoreQuotaGate = new FirestoreQuotaGate();
+const QUOTA_STATUS_MESSAGE = "Firestore usage quota exceeded. Application status is temporarily unavailable.";
+const FIRESTORE_QUOTA_STORAGE_KEY = "appliedyet.firestoreQuotaSuspendedUntil.v1";
+
+async function isProjectQuotaSuspended(): Promise<boolean> {
+  try {
+    const stored = await chrome.storage.session.get(FIRESTORE_QUOTA_STORAGE_KEY);
+    const until = stored[FIRESTORE_QUOTA_STORAGE_KEY];
+    if (typeof until === "number" && until > Date.now()) {
+      firestoreQuotaGate.restore(until);
+      return true;
+    }
+    if (until !== undefined) await chrome.storage.session.remove(FIRESTORE_QUOTA_STORAGE_KEY);
+    return firestoreQuotaGate.isSuspended();
+  } catch {
+    // A storage failure must not drop a known project quota circuit.
+    if (!firestoreQuotaGate.isSuspended()) firestoreQuotaGate.suspend();
+    return true;
+  }
+}
+
+function activateFirestoreQuotaProtection(): void {
+  firestoreQuotaGate.suspend();
+  void chrome.storage.session.set({ [FIRESTORE_QUOTA_STORAGE_KEY]: Date.now() + FIRESTORE_QUOTA_COOLDOWN_MS }).catch(() => {});
+  for (const [port, state] of activePorts) {
+    invalidateSubscriptions(state);
+    const active = state.subscription;
+    active?.unsubscribe();
+    state.subscription = null;
+    const target = active || state.requested;
+    if (target) try { port.postMessage({ type: "APPLICATION_ERROR", source: target.source, externalJobId: target.externalJobId, error: QUOTA_STATUS_MESSAGE, resolutionKind: "quota_exceeded" } as ExtensionMessage); } catch { /* disconnected */ }
+  }
+  try { chrome.runtime.sendMessage({ type: "FIRESTORE_QUOTA_EXCEEDED", error: QUOTA_STATUS_MESSAGE }); } catch { /* no popup */ }
+}
 
 const DISCOVERY_STORAGE_KEY = "appliedyet.discoverySessions.v1";
 const HISTORICAL_ATS_PROBE_ISOLATED_TABS_KEY = "appliedyet.historicalAtsProbe.isolatedTabs.v1";
@@ -406,28 +444,20 @@ async function linkDiscoverySession(
   message: GreenhouseDetectedMessage | GreenhouseConfirmLinkMessage
 ): Promise<GreenhouseAssociationResponse> {
   try {
-    logMessageStage("discovery", "association-transaction-started", { postingId: session.sourceJob.externalJobId, atsJobId: message.atsJobId });
-    const uid = await requireAuthenticatedUid();
-    await linkLinkedInPostingToAtsJob(uid, session.sourceJob.externalJobId, {
-      atsJobId: message.atsJobId,
-      canonicalUrl: message.canonicalUrl,
-      company: session.sourceJob.company,
-      title: message.title || session.sourceJob.title,
-    });
+    // Navigation matching is session-only. Explicit historical repair uses the
+    // separate, reviewed backfill confirmation message below.
     const updated = markSessionLinked(session, targetTabId, message.atsJobId);
     await writeDiscoverySessions(
       sessions.map((candidate) =>
         candidate.sessionId === session.sessionId ? updated : candidate
       )
     );
-    logMessageStage("discovery", "association-transaction-succeeded", { postingId: session.sourceJob.externalJobId, atsJobId: message.atsJobId });
     return {
       status: "linked",
       atsJobId: message.atsJobId,
       linkedInPostingId: session.sourceJob.externalJobId,
     };
   } catch (error) {
-    logMessageStage("discovery", "association-transaction-failed", { postingId: session.sourceJob.externalJobId, atsJobId: message.atsJobId, error: error instanceof Error ? error.message : "unknown" });
     return {
       status: "error",
       atsJobId: message.atsJobId,
@@ -439,15 +469,14 @@ async function linkDiscoverySession(
 async function handleDiscoveryMessage(
   message:
     | LinkedInApplyStartedMessage
-    | LinkedInAtsDiscoveredMessage
     | GreenhouseDetectedMessage
     | GreenhouseConfirmLinkMessage
     | GreenhouseProfileGetMessage
     | GreenhouseProfileSaveMessage,
   sender: chrome.runtime.MessageSender,
   requestId = diagnosticRequestId(message)
-): Promise<GreenhouseAssociationResponse | GreenhouseProfileResponse | { success: boolean; outcome?: "persisted" | "rejected" | "failed" }> {
-  if (sender.tab?.id !== undefined && await isProbeTabIsolated(sender.tab.id) && (message.type === "LINKEDIN_APPLY_STARTED" || message.type === "LINKEDIN_ATS_DISCOVERED")) {
+): Promise<GreenhouseAssociationResponse | GreenhouseProfileResponse | { success: boolean; outcome?: "persisted" | "already_linked" | "rejected" | "conflict" | "invalid_evidence" | "failed"; errorCode?: string; retryAfterMs?: number }> {
+  if (sender.tab?.id !== undefined && await isProbeTabIsolated(sender.tab.id) && message.type === "LINKEDIN_APPLY_STARTED") {
     return { success: false, outcome: "rejected" };
   }
   if (message.type === "GREENHOUSE_PROFILE_GET") {
@@ -513,6 +542,7 @@ async function handleDiscoveryMessage(
 
   if (message.type === "LINKEDIN_APPLY_STARTED") {
     if (sender.tab?.id === undefined) { logMessageStage(requestId, "session-rejected", { reason: "missing-source-tab" }); return { success: false }; }
+    // This is session-only navigation evidence and performs no Firestore work.
     const sessions = await readDiscoverySessions();
     sessions.push(
       createDiscoverySession(createSessionId(), sender.tab.id, message.job, Date.now())
@@ -520,31 +550,6 @@ async function handleDiscoveryMessage(
     await writeDiscoverySessions(sessions);
     logMessageStage(requestId, "session-created", { postingId: message.job.externalJobId, sessionCount: sessions.length });
     return { success: true };
-  }
-
-  if (message.type === "LINKEDIN_ATS_DISCOVERED") {
-    const senderUrl = sender.url || "";
-    const validSender = /^https:\/\/(?:www\.)?linkedin\.com\/jobs(?:\/|\?|$)/.test(senderUrl);
-    const detection = detectAtsJob(message.canonicalUrl);
-    if (!validSender || !detection || detection.identity.canonicalId !== message.atsJobId || message.job.source !== "linkedin" || !message.job.externalJobId) {
-      logMessageStage(requestId, "pre-navigation-association-skipped", { reason: "invalid-evidence" });
-      return { success: false, outcome: "rejected" };
-    }
-    try {
-      const uid = await requireAuthenticatedUid(requestId);
-      logMessageStage(requestId, "pre-navigation-association-started", { postingId: message.job.externalJobId, atsJobId: detection.identity.canonicalId });
-      await linkLinkedInPostingToAtsJob(uid, message.job.externalJobId, {
-        atsJobId: detection.identity.canonicalId,
-        canonicalUrl: detection.canonicalUrl,
-        company: message.job.company,
-        title: message.job.title,
-      });
-      logMessageStage(requestId, "pre-navigation-association-succeeded", { postingId: message.job.externalJobId, atsJobId: detection.identity.canonicalId });
-      return { success: true, outcome: "persisted" };
-    } catch (error) {
-      logMessageStage(requestId, "pre-navigation-association-failed", { postingId: message.job.externalJobId, atsJobId: detection.identity.canonicalId, error: error instanceof Error ? error.message : "unknown" });
-      return { success: false, outcome: "failed" };
-    }
   }
 
   const targetTabId = sender.tab?.id;
@@ -581,12 +586,9 @@ async function handleDiscoveryMessage(
     };
   }
   if (resolution.kind === "automatic" && resolution.session) {
-    return linkDiscoverySession(
-      sessions,
-      resolution.session,
-      targetTabId,
-      message
-    );
+    const updated = markSessionLinked(resolution.session, targetTabId, message.atsJobId);
+    await writeDiscoverySessions(sessions.map((candidate) => candidate.sessionId === updated.sessionId ? updated : candidate));
+    return { status: "linked", atsJobId: message.atsJobId, linkedInPostingId: resolution.session.sourceJob.externalJobId };
   }
   if (resolution.kind === "ambiguous") {
     return {
@@ -613,6 +615,7 @@ interface PortSubscription {
 interface PortState {
   subscriptionGeneration: number;
   subscription: PortSubscription | null;
+  requested?: { source: string; externalJobId: string };
 }
 
 const activePorts = new Map<chrome.runtime.Port, PortState>();
@@ -703,6 +706,15 @@ if (auth) {
 // they survive either page replacing its content script during navigation.
 if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
   chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
+    if (message && typeof message === "object" && "type" in message && message.type === "FIRESTORE_QUOTA_STATUS") {
+      void isProjectQuotaSuspended().then((suspended) => sendResponse({ suspended, retryAfterMs: firestoreQuotaGate.remainingMs() }));
+      return true;
+    }
+    if (message && typeof message === "object" && "type" in message && message.type === "FIRESTORE_QUOTA_REPORT") {
+      if ("code" in message && message.code === "resource-exhausted") activateFirestoreQuotaProtection();
+      sendResponse({ accepted: true });
+      return false;
+    }
     if (isHistoricalProbeMessage(message)) {
       handleHistoricalProbeMessage(message as Record<string, unknown>, sender)
         .then((response) => {
@@ -721,7 +733,6 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
       !("type" in message) ||
       ![
         "LINKEDIN_APPLY_STARTED",
-        "LINKEDIN_ATS_DISCOVERED",
         "GREENHOUSE_JOB_DETECTED",
         "GREENHOUSE_CONFIRM_LINK",
         "GREENHOUSE_PROFILE_GET",
@@ -735,7 +746,6 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
     handleDiscoveryMessage(
       message as
         | LinkedInApplyStartedMessage
-        | LinkedInAtsDiscoveredMessage
         | GreenhouseDetectedMessage
         | GreenhouseConfirmLinkMessage
         | GreenhouseProfileGetMessage
@@ -810,9 +820,16 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onConnect) {
 
       if (msg.type === "APPLICATION_SUBSCRIBE") {
         const { source, externalJobId } = msg;
+        const atsCanonicalUrl = verifiedSubscriptionCanonicalUrl(source, externalJobId, msg.atsCanonicalUrl, msg.atsCanonicalForExternalJobId, msg.activePostingUrl, port.sender?.url);
         const initialState = activePorts.get(port);
         if (!initialState) return;
+        initialState.requested = { source, externalJobId };
         const generation = beginSubscription(initialState);
+
+        if (await isProjectQuotaSuspended()) {
+          try { port.postMessage({ type: "APPLICATION_ERROR", source, externalJobId, error: QUOTA_STATUS_MESSAGE, resolutionKind: "quota_exceeded" } as ExtensionMessage); } catch { /* closed */ }
+          return;
+        }
 
         // Verify auth
         if (!auth?.currentUser) {
@@ -846,9 +863,10 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onConnect) {
         const uid = auth.currentUser.uid;
         const resolvedSubscription = subscribeToResolvedApplicationStatus(
           uid,
-          { source: source as Job["source"], externalJobId },
+          { source: source as Job["source"], externalJobId, atsCanonicalUrl, atsCanonicalForExternalJobId: atsCanonicalUrl ? externalJobId : undefined },
           (resolution) => {
             if (!isCurrentSubscription(activePorts.get(port), generation)) return;
+            if (resolution.kind === "error" && firebaseErrorCode(resolution.error) === "resource-exhausted") activateFirestoreQuotaProtection();
             try {
               port.postMessage(createApplicationStatusResponse(source, externalJobId, resolution));
             } catch {
@@ -857,17 +875,19 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onConnect) {
           },
           (error: Error) => {
             if (!isCurrentSubscription(activePorts.get(port), generation)) return;
+            if (firebaseErrorCode(error) === "resource-exhausted") activateFirestoreQuotaProtection();
             try {
               port.postMessage({
                 type: "APPLICATION_ERROR",
                 source,
                 externalJobId,
-                error: error.message || "Failed to load application status.",
+                error: firebaseErrorCode(error) === "resource-exhausted" ? QUOTA_STATUS_MESSAGE : error.message || "Failed to load application status.",
+                resolutionKind: firebaseErrorCode(error) === "resource-exhausted" ? "quota_exceeded" : "error",
               } as ExtensionMessage);
             } catch {
               // Port closed
             }
-          }
+          },
         );
 
         const stateAfterSetup = activePorts.get(port);
@@ -889,6 +909,7 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onConnect) {
           invalidateSubscriptions(state);
           state.subscription?.unsubscribe();
           state.subscription = null;
+          state.requested = undefined;
         }
         return;
       }
@@ -911,6 +932,10 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onConnect) {
           }
         }
 
+        if (await isProjectQuotaSuspended()) {
+          port.postMessage({ type: "MARK_JOB_APPLIED_RESPONSE", requestId, source, externalJobId, success: false, error: QUOTA_STATUS_MESSAGE } as ExtensionMessage);
+          return;
+        }
         try {
           await markJobAsApplied(auth.currentUser.uid, job);
           port.postMessage({
@@ -921,6 +946,7 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onConnect) {
             success: true,
           } as ExtensionMessage);
         } catch (err) {
+          if (firebaseErrorCode(err) === "resource-exhausted") activateFirestoreQuotaProtection();
           port.postMessage({
             type: "MARK_JOB_APPLIED_RESPONSE",
             requestId,
@@ -950,6 +976,11 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onConnect) {
           }
         }
 
+        if (await isProjectQuotaSuspended()) {
+          port.postMessage({ type: "DELETE_APPLICATION_RESPONSE", requestId, source, externalJobId, success: false, error: QUOTA_STATUS_MESSAGE } as ExtensionMessage);
+          return;
+        }
+
         try {
           await deleteApplication(auth.currentUser.uid, source, externalJobId);
           port.postMessage({
@@ -960,6 +991,7 @@ if (typeof chrome !== "undefined" && chrome.runtime?.onConnect) {
             success: true,
           } as ExtensionMessage);
         } catch (err) {
+          if (firebaseErrorCode(err) === "resource-exhausted") activateFirestoreQuotaProtection();
           port.postMessage({
             type: "DELETE_APPLICATION_RESPONSE",
             requestId,

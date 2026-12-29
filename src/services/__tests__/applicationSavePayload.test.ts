@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import type { Application, ApplicationStatus } from "../../types/application";
-import { createApplicationSavePayload } from "../applicationSavePayload";
+import { assertMarkAppliedPreservesExistingApplication, assertSavePreservesExistingApplication, createApplicationSavePayload } from "../applicationSavePayload";
 import { createApplicationStatusUpdate } from "../applicationStatusUpdate";
 
 const originalAppliedAt = { marker: "original-applied-at" } as unknown as Application["appliedAt"];
@@ -90,10 +90,33 @@ assert.equal(discoveredPostingPayload.atsJobId, verifiedAtsId);
 assert.equal(discoveredPostingPayload.atsProvider, "greenhouse");
 assert.equal(discoveredPostingPayload.status, "saved", "canonical metadata must not change the existing status vocabulary");
 assert.equal(discoveredPostingPayload.appliedAt, null, "saving a discovered posting must not mark it applied");
+const incompleteExistingIdentity = createApplicationSavePayload(
+  {
+    ...application("saved", null),
+    trackingVersion: 2,
+    atsJobId: verifiedAtsId,
+    atsProvider: "greenhouse",
+    atsUrl: "https://job-boards.greenhouse.io/affirm/jobs/8040753003",
+  },
+  { ...application("saved", null), atsJobId: verifiedAtsId },
+  serverTimestamp
+);
+assert.equal(incompleteExistingIdentity.atsProvider, "greenhouse", "explicit tracking fills missing provider metadata on an existing record");
+assert.equal(incompleteExistingIdentity.atsUrl, "https://job-boards.greenhouse.io/affirm/jobs/8040753003", "explicit tracking fills missing canonical URL metadata");
 assert.throws(() => createApplicationSavePayload(
   { ...application("saved", null), atsJobId: "greenhouse:affirm:999", atsProvider: "greenhouse" },
   { ...application("saved", null), atsJobId: verifiedAtsId, atsProvider: "greenhouse" },
   serverTimestamp
 ));
+assert.doesNotThrow(() => assertSavePreservesExistingApplication(application("saved", originalAppliedAt)));
+for (const status of ["applied", "interview", "offer", "rejected", "rejected_after_interview"] as const) {
+  assert.throws(() => assertSavePreservesExistingApplication(application(status, originalAppliedAt)), `${status} cannot be silently replaced by Save`);
+}
+assert.doesNotThrow(() => assertMarkAppliedPreservesExistingApplication(application("saved", null), verifiedAtsId));
+assert.doesNotThrow(() => assertMarkAppliedPreservesExistingApplication(application("applied", originalAppliedAt), verifiedAtsId));
+for (const status of ["interview", "offer", "rejected", "rejected_after_interview"] as const) {
+  assert.throws(() => assertMarkAppliedPreservesExistingApplication(application(status, originalAppliedAt), verifiedAtsId), `${status} cannot be overwritten by Mark Applied`);
+}
+assert.throws(() => assertMarkAppliedPreservesExistingApplication({ ...application("saved", null), atsJobId: "greenhouse:affirm:old" }, verifiedAtsId));
 
 console.log("Application save payload appliedAt tests passed.");

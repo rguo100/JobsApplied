@@ -48,6 +48,8 @@ export function extractGreenhouseJobMetadata(doc: Document = document): Job | nu
     title,
     location,
     url: detection.canonicalUrl,
+    atsCanonicalUrl: detection.canonicalUrl,
+    atsCanonicalForExternalJobId: detection.identity.canonicalId,
   };
 }
 

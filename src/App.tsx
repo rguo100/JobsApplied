@@ -9,6 +9,7 @@ import {
   deleteApplication,
 } from "./services/applicationService";
 import { canTakeVisiblePostingAction, subscribeToResolvedApplicationStatus } from "./services/applicationStatusResolver";
+import { FIRESTORE_QUOTA_USER_MESSAGE } from "./services/firestoreQuotaProtection";
 import {
   BookmarkCheck,
   RefreshCw,
@@ -67,6 +68,8 @@ function PopupContent() {
 
   // Tracks the active job ID for SPA safety and stale-response rejection
   const currentActiveJobIdRef = useRef<string | null>(null);
+  const currentActiveAtsUrlRef = useRef<string | undefined>(undefined);
+  const statusSubscriptionRef = useRef<ReturnType<typeof subscribeToResolvedApplicationStatus> | null>(null);
 
   // Function to fetch active job from active tab
   const fetchActiveTabJob = useCallback(() => {
@@ -206,6 +209,7 @@ function PopupContent() {
     const currentJob = job;
     const activeJobId = currentJob?.externalJobId || null;
     currentActiveJobIdRef.current = activeJobId;
+    currentActiveAtsUrlRef.current = currentJob?.atsCanonicalForExternalJobId === activeJobId ? currentJob?.atsCanonicalUrl : undefined;
     setApplicationError(null);
 
     // If unauthenticated or no job detected, clear application state immediately
@@ -227,12 +231,15 @@ function PopupContent() {
 
     let isDisposed = false;
 
-    const subscription = subscribeToResolvedApplicationStatus(
+    let subscription: ReturnType<typeof subscribeToResolvedApplicationStatus> | null = null;
+    const startSubscription = () => {
+      if (isDisposed) return;
+      subscription = subscribeToResolvedApplicationStatus(
       user.uid,
-      { source: currentJob.source, externalJobId: activeJobId },
+      { source: currentJob.source, externalJobId: activeJobId, atsCanonicalUrl: currentJob.atsCanonicalUrl, atsCanonicalForExternalJobId: currentJob.atsCanonicalForExternalJobId },
       (resolution) => {
         // Guard against stale asynchronous callbacks if the user rapidly navigated away
-        if (isDisposed || currentActiveJobIdRef.current !== activeJobId) {
+        if (isDisposed || currentActiveJobIdRef.current !== activeJobId || currentActiveAtsUrlRef.current !== (currentJob.atsCanonicalForExternalJobId === activeJobId ? currentJob.atsCanonicalUrl : undefined)) {
           return;
         }
         setCanMutateResolved(canTakeVisiblePostingAction(resolution));
@@ -260,31 +267,70 @@ function PopupContent() {
           setResolvedStatus(undefined);
           setResolvedAppliedAt(undefined);
           setCanonicalInherited(false);
+          if (resolution.kind === "error" && resolution.error && "code" in resolution.error && resolution.error.code === "resource-exhausted" && typeof chrome !== "undefined" && chrome.runtime?.sendMessage) {
+            chrome.runtime.sendMessage({ type: "FIRESTORE_QUOTA_REPORT", code: "resource-exhausted" }).catch(() => {});
+          }
           setApplicationError(resolution.kind === "error"
-            ? "Could not load application status. Try again shortly."
+            ? resolution.error && "code" in resolution.error && resolution.error.code === "resource-exhausted"
+              ? FIRESTORE_QUOTA_USER_MESSAGE
+              : "Could not load application status. Try again shortly."
             : "Application status could not be verified because the identity or application records are incomplete or conflicting.");
         }
       },
       (err) => {
-        if (isDisposed || currentActiveJobIdRef.current !== activeJobId) {
+        if (isDisposed || currentActiveJobIdRef.current !== activeJobId || currentActiveAtsUrlRef.current !== (currentJob.atsCanonicalForExternalJobId === activeJobId ? currentJob.atsCanonicalUrl : undefined)) {
           return;
         }
         console.error("AppliedYet: Application read error:", err);
         setApplicationError(err.message || "Failed to load application status.");
         setCanMutateResolved(false);
         setApplicationLoading(false);
-      }
-    );
+      },
+      );
+      statusSubscriptionRef.current = subscription;
+    };
+    if (typeof chrome !== "undefined" && chrome.runtime?.sendMessage) {
+      chrome.runtime.sendMessage({ type: "FIRESTORE_QUOTA_STATUS" }, (response) => {
+        if (isDisposed || chrome.runtime.lastError) return;
+        if (response?.suspended) {
+          setApplicationLoading(false);
+          setCanMutateResolved(false);
+          setApplicationError("Firestore usage quota exceeded. Application status is temporarily unavailable.");
+        } else startSubscription();
+      });
+    } else startSubscription();
 
     return () => {
       isDisposed = true;
       try {
-        subscription.dispose();
+        subscription?.dispose();
+        if (statusSubscriptionRef.current === subscription) statusSubscriptionRef.current = null;
       } catch {
         // Safe cleanup
       }
     };
-  }, [user, job?.externalJobId, job?.source]);
+  }, [user, job?.externalJobId, job?.source, job?.atsCanonicalUrl, job?.atsCanonicalForExternalJobId]);
+
+  // The popup owns a separate resolver subscription. Coordinate the extension
+  // project quota circuit with the service worker and tear down this subscription
+  // on quota notification rather than repeatedly refreshing it.
+  useEffect(() => {
+    if (!user || !job || typeof chrome === "undefined" || !chrome.runtime?.sendMessage) return;
+    const listener = (message: any) => {
+      if (message?.type !== "FIRESTORE_QUOTA_EXCEEDED") return;
+      statusSubscriptionRef.current?.dispose();
+      statusSubscriptionRef.current = null;
+      setApplication(null);
+      setResolvedStatus(undefined);
+      setResolvedAppliedAt(undefined);
+      setCanonicalInherited(false);
+      setCanMutateResolved(false);
+      setApplicationLoading(false);
+      setApplicationError(FIRESTORE_QUOTA_USER_MESSAGE);
+    };
+    chrome.runtime.onMessage.addListener(listener);
+    return () => { chrome.runtime.onMessage.removeListener(listener); };
+  }, [user, job?.externalJobId, job?.source, job?.atsCanonicalUrl, job?.atsCanonicalForExternalJobId]);
 
   // Core Action: Mark as Applied
   const handleMarkAsApplied = async () => {

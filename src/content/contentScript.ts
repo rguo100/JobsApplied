@@ -1,4 +1,4 @@
-import { extractLinkedInJob, getActiveDetailPane } from "./linkedinJobExtractor";
+import { extractLinkedInJob, getActiveDetailPane, getActiveDetailPanePostingIds } from "./linkedinJobExtractor";
 import {
   ExtensionMessage,
   Job,
@@ -9,48 +9,38 @@ import {
 } from "./widget/jobMetadata";
 import { WidgetManager } from "./widget/widgetManager";
 import { createAnimationFrameCoalescer } from "./animationFrameCoalescer";
-import {
-  classifyExternalApplyAction,
-  LinkedInApplyStartedMessage,
-  LinkedInAtsDiscoveredMessage,
-} from "./linkedinApplyDiscovery";
-import { extractAllowedRecruitmentRedirect, extractLinkedInApplyDestination } from "./linkedinApplyDestination";
-import { inspectLinkedInApplyDestination } from "./linkedinApplyDestination";
+import { classifyExternalApplyAction, LinkedInApplyStartedMessage } from "./linkedinApplyDiscovery";
+import { extractAllowedRecruitmentRedirect, inspectLinkedInApplyDestination } from "./linkedinApplyDestination";
 import { assessProbePage } from "./historicalAtsBackfillProbe";
 
 console.log("[AppliedYet] content script initialized");
 
 let lastJobId: string | null = null;
 let lastExtractedJob: Job | null = null;
-const preNavigationDiscoveries = new Set<string>();
-let destinationDiscoveryTimer: ReturnType<typeof setTimeout> | null = null;
 let dryRunProbe: { runId: string; documentId: string; requestedPostingId: string; firstStableKey?: string; firstStableAt?: number; reported?: boolean; redirectResolving?: boolean } | null = null;
 let probeTimeout: ReturnType<typeof setTimeout> | null = null;
 let discoveryInitializationComplete = false;
 let dryRunIsolation = false;
 
-function discoverVisibleAtsDestination(job: Job): void {
-  if (dryRunIsolation) return;
+function extractActiveLinkedInJob(): Job | null {
+  const job = extractLinkedInJob(document, window.location.href);
+  if (!job) return null;
   const pane = getActiveDetailPane(document);
-  if (!pane) return;
-  const detection = extractLinkedInApplyDestination(pane);
-  if (!detection) return;
-  const key = `${job.externalJobId}:${detection.identity.canonicalId}`;
-  if (preNavigationDiscoveries.has(key)) return;
-  preNavigationDiscoveries.add(key);
-  console.info("[AppliedYet Discovery] pre-navigation-destination-detected", { postingId: job.externalJobId, atsJobId: detection.identity.canonicalId });
-  const message: LinkedInAtsDiscoveredMessage = { type: "LINKEDIN_ATS_DISCOVERED", job, atsJobId: detection.identity.canonicalId, canonicalUrl: detection.canonicalUrl };
-  chrome.runtime.sendMessage(message).then((response) => {
-    if (response?.success) {
-      console.info("[AppliedYet Discovery] pre-navigation-association-succeeded", { postingId: job.externalJobId, atsJobId: detection.identity.canonicalId, outcome: response.outcome || "persisted" });
-    } else {
-      preNavigationDiscoveries.delete(key);
-      console.warn("[AppliedYet Discovery] pre-navigation-association-failed", { postingId: job.externalJobId, atsJobId: detection.identity.canonicalId, outcome: response?.outcome || "failed" });
-    }
-  }).catch((error) => {
-    preNavigationDiscoveries.delete(key);
-    console.warn("[AppliedYet Discovery] pre-navigation-association-failed", { postingId: job.externalJobId, atsJobId: detection.identity.canonicalId, error: error instanceof Error ? error.message : "delivery-failed" });
-  });
+  const panePostingIds = pane ? getActiveDetailPanePostingIds(pane) : [];
+  if (panePostingIds.length > 1 || (panePostingIds.length === 1 && panePostingIds[0] !== job.externalJobId)) return null;
+  const inspection = pane ? inspectLinkedInApplyDestination(pane) : { kind: "none" } as const;
+  const detection = inspection.kind === "verified" ? inspection.detection : null;
+  const invalidated = inspection.kind === "ambiguous" || inspection.kind === "unsupported" || inspection.kind === "easy_apply";
+  const previous = lastExtractedJob?.externalJobId === job.externalJobId && lastExtractedJob.atsCanonicalForExternalJobId === job.externalJobId
+    ? lastExtractedJob.atsCanonicalUrl
+    : undefined;
+  const canonicalUrl = detection?.canonicalUrl || (!invalidated ? previous : undefined);
+  return {
+    ...job,
+    atsCanonicalUrl: canonicalUrl,
+    atsCanonicalForExternalJobId: canonicalUrl ? job.externalJobId : undefined,
+    atsCanonicalEvidenceInvalidated: invalidated,
+  };
 }
 
 function notifyJobUpdated(job: Job) {
@@ -84,21 +74,18 @@ function beginExternalApplyDiscovery(event: Event) {
   if (!(target instanceof Element)) return;
   const classification = classifyExternalApplyAction(target);
   if (!classification.matches) return;
-  const job = extractLinkedInJob(document, window.location.href);
-  if (!job) { console.warn("[AppliedYet Discovery] apply-click-rejected", { reason: "no-linkedin-job" }); return; }
+  const job = extractActiveLinkedInJob();
+  if (!job) return;
   const now = Date.now();
   if (lastDiscoveryPostingId === job.externalJobId && now - lastDiscoveryAt < 5_000) return;
   lastDiscoveryPostingId = job.externalJobId;
   lastDiscoveryAt = now;
-  console.info("[AppliedYet Discovery] apply-click-detected", { postingId: job.externalJobId });
   const message: LinkedInApplyStartedMessage = {
     type: "LINKEDIN_APPLY_STARTED",
     job,
   };
   chrome.runtime.sendMessage(message).then(() => {
-    console.info("[AppliedYet Discovery] session-message-delivered", { postingId: job.externalJobId });
   }).catch((error) => {
-    console.warn("[AppliedYet Discovery] session-message-failed", { postingId: job.externalJobId, error: error instanceof Error ? error.message : "delivery-failed" });
     // Navigation may dispose the page immediately; the background owns persistence.
   });
 }
@@ -110,7 +97,7 @@ document.addEventListener("click", beginExternalApplyDiscovery, true);
 
 function updateJobExtraction(): Job | null {
   if (!discoveryInitializationComplete) return null;
-  const job = extractLinkedInJob(document, window.location.href);
+  const job = extractActiveLinkedInJob();
 
   // Notify the inline widget manager of current job detection
   widgetManager?.onJobDetected(job);
@@ -121,16 +108,13 @@ function updateJobExtraction(): Job | null {
       lastJobId = job.externalJobId;
       lastExtractedJob = job;
       notifyJobUpdated(lastExtractedJob);
-      if (destinationDiscoveryTimer) clearTimeout(destinationDiscoveryTimer);
-      destinationDiscoveryTimer = setTimeout(() => {
-        const current = extractLinkedInJob(document, window.location.href);
-        if (current?.externalJobId === job.externalJobId) discoverVisibleAtsDestination(current);
-      }, 150);
-    } else if (lastExtractedJob && hasBetterJobMetadata(lastExtractedJob, job)) {
+    } else if (lastExtractedJob && (lastExtractedJob.atsCanonicalUrl !== job.atsCanonicalUrl || hasBetterJobMetadata(lastExtractedJob, job))) {
       lastExtractedJob = mergeJobMetadata(lastExtractedJob, job);
+      lastExtractedJob.atsCanonicalUrl = job.atsCanonicalUrl;
+      lastExtractedJob.atsCanonicalForExternalJobId = job.atsCanonicalForExternalJobId;
+      lastExtractedJob.atsCanonicalEvidenceInvalidated = job.atsCanonicalEvidenceInvalidated;
       notifyJobUpdated(lastExtractedJob);
     }
-    if (!isNewJob) discoverVisibleAtsDestination(job);
   }
   evaluateDryRunProbe(job);
   return job;
@@ -214,7 +198,7 @@ function hasNativeClosedPosting(scope: Element | null): boolean {
 if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage) {
   chrome.runtime.onMessage.addListener((message: ExtensionMessage, _sender, sendResponse) => {
     if (message.type === "GET_CURRENT_JOB") {
-      const currentJob = extractLinkedInJob(document, window.location.href);
+      const currentJob = extractActiveLinkedInJob();
       sendResponse({ type: "CURRENT_JOB_RESPONSE", job: currentJob, dryRun: dryRunIsolation });
     }
     return true; // Keep channel open for async response

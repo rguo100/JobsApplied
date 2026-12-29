@@ -15,6 +15,7 @@ export function createApplicationStatusResponse(
       application: resolution.application,
       resolvedStatus: resolution.status,
       resolvedAppliedAt: resolution.appliedAt,
+      ...(resolution.canonicalInherited ? { canonicalInherited: true } : {}),
       safeMutation: canTakeVisiblePostingAction(resolution),
       resolutionKind: resolution.kind,
     };
@@ -40,7 +41,9 @@ export function createApplicationStatusResponse(
   }
 
   const error = resolution.kind === "error"
-    ? "Could not load the application status. Try again shortly."
+    ? (resolution.error && typeof resolution.error === "object" && "code" in resolution.error && resolution.error.code === "resource-exhausted"
+      ? "Firestore usage quota exceeded. Application status is temporarily unavailable."
+      : "Could not load the application status. Try again shortly.")
     : resolution.kind === "status_conflict"
       ? "Linked applications have conflicting statuses; the status could not be confirmed."
       : resolution.kind === "identity_conflict"
@@ -48,6 +51,7 @@ export function createApplicationStatusResponse(
         : "The application status could not be verified. Try again shortly.";
   return {
     type: "APPLICATION_ERROR", source, externalJobId, error,
-    resolutionKind: resolution.kind,
+    resolutionKind: resolution.kind === "error" && resolution.error && typeof resolution.error === "object" && "code" in resolution.error && resolution.error.code === "resource-exhausted"
+      ? "quota_exceeded" : resolution.kind,
   };
 }

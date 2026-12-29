@@ -1,6 +1,7 @@
 import { Application, ApplicationStatus } from "../../types/application";
 import { Timestamp } from "firebase/firestore";
 import { parseAtsJobId } from "../../types/ats";
+import { selectCanonicalApplicationStatus } from "../../services/canonicalApplicationStatus";
 
 export type SortOption = "newest" | "oldest" | "company_asc";
 export type ApplicationDatePreset = "all_time" | "today" | "yesterday" | "this_week" | "last_week" | "last_7_days" | "last_30_days" | "this_month" | "last_month" | "custom";
@@ -154,7 +155,7 @@ export interface SummaryCounts {
  */
 export function deduplicateVerifiedAtsApplications<T extends Application>(applications: T[]): T[] {
   const result: T[] = [];
-  const byAtsJobId = new Map<string, number>();
+  const byAtsJobId = new Map<string, { index: number; applications: T[] }>();
   for (const app of applications) {
     let atsJobId: string | null = null;
     try {
@@ -164,18 +165,32 @@ export function deduplicateVerifiedAtsApplications<T extends Application>(applic
       result.push(app);
       continue;
     }
-    const existingIndex = byAtsJobId.get(atsJobId);
-    if (existingIndex === undefined) {
-      byAtsJobId.set(atsJobId, result.length);
+    const group = byAtsJobId.get(atsJobId);
+    if (group === undefined) {
+      byAtsJobId.set(atsJobId, { index: result.length, applications: [app] });
       result.push(app);
       continue;
     }
-    const existing = result[existingIndex];
+    group.applications.push(app);
+    const existing = result[group.index];
+    let representative = existing;
     if (getApplicationTimestampMillis(app) > getApplicationTimestampMillis(existing)) {
-      result[existingIndex] = app;
+      representative = app;
     }
+    const selection = selectCanonicalApplicationStatus(group.applications);
+    result[group.index] = selection.kind === "resolved"
+      ? { ...representative, status: selection.status, canonicalStatusConflict: false, canonicalStatusInherited: group.applications.length > 1 } as T
+      : { ...representative, canonicalStatusConflict: true } as T;
   }
   return result;
+}
+
+/** Snapshot-only inventory; this helper never fetches or repairs identity. */
+export function applicationsMissingCanonicalIdentity<T extends Application>(applications: T[]): T[] {
+  return applications.filter((application) =>
+    (application.source === "linkedin" || application.source === "greenhouse") &&
+    (!application.atsJobId || !application.atsProvider)
+  );
 }
 
 /**
@@ -247,6 +262,7 @@ export function calculateSummaryCounts(applications: Application[]): SummaryCoun
   let offer = 0;
 
   for (const app of applications) {
+    if ((app as Application & { canonicalStatusConflict?: boolean }).canonicalStatusConflict) continue;
     switch (app.status) {
       case "applied":
         applied++;
@@ -294,7 +310,7 @@ export function filterAndSortApplications<T extends Application>(
 
   // 1. Filter applications
   const cohort = filterApplicationsForConversionAnalytics(applications, filterState, referenceDate);
-  const filtered = normalizedStatus === "all" ? cohort : cohort.filter((app) => app.status === normalizedStatus);
+  const filtered = normalizedStatus === "all" ? cohort : cohort.filter((app) => !("canonicalStatusConflict" in app && app.canonicalStatusConflict) && app.status === normalizedStatus);
 
   // 2. Sort applications
   return filtered.sort((a, b) => {

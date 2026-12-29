@@ -84,10 +84,13 @@ export const ApplicationTable: React.FC<ApplicationTableProps> = ({
 
                   {/* Status */}
                   <td className="px-4 py-4 align-middle whitespace-nowrap">
-                    <StatusBadge
-                      status={app.status}
-                      onStatusChange={(newStatus) => onStatusChange(app, newStatus)}
-                    />
+                    {app.canonicalStatusConflict ? (
+                      <span className="inline-flex rounded-md border border-amber-200 bg-amber-50 px-2.5 py-1 text-xs font-medium text-amber-800" role="status">
+                        Status could not be confirmed
+                      </span>
+                    ) : (
+                      <StatusBadge status={app.status} onStatusChange={app.canonicalStatusInherited ? undefined : (newStatus) => onStatusChange(app, newStatus)} />
+                    )}
                   </td>
 
                   {/* Applied Date */}
@@ -119,15 +122,19 @@ export const ApplicationTable: React.FC<ApplicationTableProps> = ({
                       <span className="text-gray-300 text-xs">—</span>
                     )}
 
-                    <button
-                      type="button"
-                      onClick={() => onRequestDelete(app)}
-                      className="inline-flex items-center space-x-1 px-2.5 py-1.5 rounded-md text-xs font-medium text-gray-600 hover:text-rose-700 bg-white hover:bg-rose-50 border border-gray-200 hover:border-rose-200 transition"
-                      title="Remove application"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                      <span>Delete</span>
-                    </button>
+                    {app.canonicalStatusConflict || app.canonicalStatusInherited ? (
+                      <span className="text-gray-300 text-xs" title="Actions are unavailable for a canonical cross-posting row">—</span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => onRequestDelete(app)}
+                        className="inline-flex items-center space-x-1 px-2.5 py-1.5 rounded-md text-xs font-medium text-gray-600 hover:text-rose-700 bg-white hover:bg-rose-50 border border-gray-200 hover:border-rose-200 transition"
+                        title="Remove application"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Delete</span>
+                      </button>
+                    )}
                   </td>
                 </tr>
               );

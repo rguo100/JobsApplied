@@ -7,6 +7,12 @@ export interface Job {
   company: string;
   location: string;
   url: string;
+  /** Ephemeral, locally verified canonical job URL. Never persisted by discovery. */
+  atsCanonicalUrl?: string;
+  /** Posting identity the local destination was extracted from; guards SPA staleness. */
+  atsCanonicalForExternalJobId?: string;
+  /** Explicit contradictory/unsupported native destination evidence clears a prior same-posting URL. */
+  atsCanonicalEvidenceInvalidated?: boolean;
 }
 
 export interface MutationIdentity {
@@ -24,7 +30,7 @@ export type ExtensionMessage =
   // Content ↔ Background Bridge messages for Day 4 Inline Widget
   | { type: "AUTH_STATE_REQUEST" }
   | { type: "AUTH_STATE_RESPONSE"; isAuthenticated: boolean; uid?: string }
-  | { type: "APPLICATION_SUBSCRIBE"; source: string; externalJobId: string }
+  | { type: "APPLICATION_SUBSCRIBE"; source: string; externalJobId: string; atsCanonicalUrl?: string; atsCanonicalForExternalJobId?: string; activePostingUrl?: string }
   | { type: "APPLICATION_UNSUBSCRIBE"; source: string; externalJobId: string }
   | { type: "APPLICATION_DATA"; source: string; externalJobId: string; application: Application | null; safeMutation?: boolean; resolutionKind?: string; resolvedStatus?: Application["status"]; resolvedAppliedAt?: Application["appliedAt"]; canonicalInherited?: boolean }
   | { type: "APPLICATION_ERROR"; source: string; externalJobId: string; error: string; resolutionKind?: string }

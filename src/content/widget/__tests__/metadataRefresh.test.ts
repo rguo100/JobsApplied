@@ -14,6 +14,9 @@ import {
   mergeJobMetadata,
 } from "../jobMetadata";
 import { getApplicationDocId } from "../../../types/application";
+import { WidgetManager } from "../widgetManager";
+import { verifiedSubscriptionCanonicalUrl } from "../../../background/subscriptionCanonicalEvidence";
+import { beginSubscription, isCurrentSubscription } from "../../../background/subscriptionGeneration";
 
 console.log("Running Metadata Refresh & Data Quality regression tests...");
 
@@ -44,6 +47,67 @@ const jobB: Job = {
   location: "Kelowna, BC",
   url: "https://www.linkedin.com/jobs/view/4125890123/",
 };
+
+// The actual WidgetManager must forward a late canonical identity for the same
+// posting, retain it during an evidence-free DOM mutation, and not carry it to
+// the next LinkedIn posting.
+{
+  const oldWindow = (globalThis as any).window;
+  const active = { location: { href: "https://www.linkedin.com/jobs/view/4483688948/" } };
+  (globalThis as any).window = active;
+  try {
+    const manager = new WidgetManager();
+    const sent: any[] = [];
+    const internal = manager as any;
+    internal.isAuthenticated = true;
+    internal.isConnected = true;
+    internal.port = { postMessage: (message: unknown) => sent.push(message) };
+    internal.ensureWidgetMounted = () => {};
+    internal.scheduleMountCheck = () => {};
+
+    const jobId = "4483688948";
+    const beforeDestination: Job = { ...completeJobA, externalJobId: jobId, url: `https://www.linkedin.com/jobs/view/${jobId}/` };
+    manager.onJobDetected(beforeDestination);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].type, "APPLICATION_SUBSCRIBE");
+    assert.equal(sent[0].atsCanonicalUrl, undefined, "initial Level 2 request has no destination evidence");
+
+    const canonical: Job = {
+      ...beforeDestination,
+      atsCanonicalUrl: "https://job-boards.greenhouse.io/affirm/jobs/8016932003",
+      atsCanonicalForExternalJobId: jobId,
+    };
+    manager.onJobDetected(canonical);
+    assert.equal(sent.length, 2, "late canonical evidence starts a replacement subscription");
+    assert.equal(sent[1].atsCanonicalForExternalJobId, jobId);
+    const accepted = verifiedSubscriptionCanonicalUrl(
+      sent[1].source, sent[1].externalJobId, sent[1].atsCanonicalUrl,
+      sent[1].atsCanonicalForExternalJobId, sent[1].activePostingUrl,
+      "https://www.linkedin.com/jobs/view/4483691535/",
+    );
+    assert.equal(accepted, canonical.atsCanonicalUrl, "background accepts current SPA posting despite stale port URL");
+
+    manager.onJobDetected({ ...beforeDestination, atsCanonicalEvidenceInvalidated: false });
+    assert.equal(sent.length, 2, "transient missing Apply DOM does not downgrade or resubscribe");
+    assert.equal(internal.currentJob.atsCanonicalUrl, canonical.atsCanonicalUrl);
+
+    const nextId = "4499499237";
+    active.location.href = `https://www.linkedin.com/jobs/search/?currentJobId=${nextId}`;
+    manager.onJobDetected({ ...beforeDestination, externalJobId: nextId, url: `https://www.linkedin.com/jobs/view/${nextId}/` });
+    assert.equal(sent.length, 4, "posting switch disposes the old request and starts Level 2 for the new posting");
+    assert.equal(sent[2].type, "APPLICATION_UNSUBSCRIBE");
+    assert.equal(sent[3].externalJobId, nextId);
+    assert.equal(sent[3].atsCanonicalUrl, undefined, "Job A canonical evidence is not reused for Job B");
+    const backgroundState = { subscriptionGeneration: 0, subscription: null } as any;
+    const level2Generation = beginSubscription(backgroundState);
+    const level1Generation = beginSubscription(backgroundState);
+    assert.equal(isCurrentSubscription(backgroundState, level2Generation), false, "late Level 2 responses are invalid after canonical replacement");
+    assert.equal(isCurrentSubscription(backgroundState, level1Generation), true, "only the latest canonical subscription can publish");
+  } finally {
+    if (oldWindow === undefined) delete (globalThis as any).window;
+    else (globalThis as any).window = oldWindow;
+  }
+}
 
 // Test 1: Inline mutation preserves company
 {
@@ -92,6 +156,12 @@ const jobB: Job = {
   assert.equal(merged.title, "Software Engineer II (Money Movement & Card Ledger)");
   assert.equal(merged.externalJobId, "3981726450");
   assert.equal(merged.source, "linkedin");
+
+  const verifiedMetadata: Job = { ...partialEarlyJobA, atsCanonicalUrl: "https://job-boards.greenhouse.io/affirm/jobs/8016932003", atsCanonicalForExternalJobId: partialEarlyJobA.externalJobId };
+  const mergedIdentity = mergeJobMetadata(partialEarlyJobA, verifiedMetadata);
+  assert.equal(mergedIdentity.atsCanonicalForExternalJobId, partialEarlyJobA.externalJobId, "metadata merging retains the active posting binding");
+  assert.equal(mergeJobMetadata(mergedIdentity, partialEarlyJobA).atsCanonicalUrl, verifiedMetadata.atsCanonicalUrl, "temporary missing destination DOM does not erase verified same-posting evidence");
+  assert.equal(mergeJobMetadata(mergedIdentity, { ...partialEarlyJobA, atsCanonicalEvidenceInvalidated: true }).atsCanonicalUrl, undefined, "explicit ambiguous or unsupported destination evidence clears the prior identity");
 
   // Also verify that a subsequent degraded extraction does not overwrite good metadata
   const degradedExtraction: Job = {

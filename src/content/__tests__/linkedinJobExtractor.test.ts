@@ -5,6 +5,7 @@ import {
   extractLocationFromMetadataLine,
   extractLocation,
   extractLinkedInJob,
+  getActiveDetailPanePostingIds,
   normalizeText,
 } from "../linkedinJobExtractor";
 
@@ -52,6 +53,21 @@ class FixtureElement {
 }
 
 const tests: TestCase[] = [
+  {
+    name: "Active detail pane exposes its own posting identity for SPA stale-pane rejection",
+    run: () => {
+      const header = {
+        getAttribute: (name: string) => name === "data-job-id" ? "4483688948" : null,
+        querySelectorAll: () => [],
+      };
+      const pane = {
+        matches: () => false,
+        querySelectorAll: (selector: string) => selector.includes("job-details-jobs-unified-top-card") ? [header] : [],
+      };
+      const ids = getActiveDetailPanePostingIds(pane as any);
+      if (ids.length !== 1 || ids[0] !== "4483688948") throw new Error(`Expected active pane posting ID, got ${ids.join(",")}`);
+    },
+  },
   {
     name: "Scenario A: Affirm - Software Engineer II - Victoria, BC (Remote)",
     run: () => {

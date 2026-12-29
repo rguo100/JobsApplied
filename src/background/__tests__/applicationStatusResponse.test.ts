@@ -59,4 +59,15 @@ for (const unresolved of [
   assert.equal(uncertain.type, "APPLICATION_ERROR", `${unresolved.kind} cannot be serialized as a definitive absence`);
 }
 
+const quotaMessage = createApplicationStatusResponse("linkedin", "quota-posting", {
+  kind: "error", applications: [],
+  error: Object.assign(new Error("quota"), { code: "resource-exhausted" }),
+  uniqueMutationTarget: false,
+});
+assert.equal(quotaMessage.type, "APPLICATION_ERROR");
+if (quotaMessage.type === "APPLICATION_ERROR") {
+  assert.equal(quotaMessage.error, "Firestore usage quota exceeded. Application status is temporarily unavailable.");
+  assert.equal(quotaMessage.resolutionKind, "quota_exceeded", "quota is an internal error classification, not an application status");
+}
+
 console.log("Application status background response tests passed.");

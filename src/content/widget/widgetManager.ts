@@ -134,6 +134,8 @@ export class WidgetManager {
 
     if (msg.type === "APPLICATION_ERROR") {
       this.widget?.setState({
+        mode: "error",
+        canMutate: false,
         errorMessage: msg.error,
         isMutating: false,
       });
@@ -152,6 +154,9 @@ export class WidgetManager {
         type: "APPLICATION_SUBSCRIBE",
         source: this.currentJob.source,
         externalJobId: this.currentJob.externalJobId,
+        atsCanonicalUrl: this.currentJob.atsCanonicalUrl,
+        atsCanonicalForExternalJobId: this.currentJob.atsCanonicalForExternalJobId,
+        activePostingUrl: this.currentJob.source === "linkedin" && typeof window !== "undefined" ? window.location.href : undefined,
       } as ExtensionMessage);
     } catch {
       // Port disconnected
@@ -355,17 +360,27 @@ export class WidgetManager {
       // Same job detected again (e.g. DOM update or detail pane finished rendering):
       // Refresh active metadata if the new extraction has non-fallback values
       if (this.currentJob) {
-        if (hasBetterJobMetadata(this.currentJob, job)) {
-          const merged = mergeJobMetadata(this.currentJob, job);
+        const preservingTransientEvidence = Boolean(this.currentJob.atsCanonicalUrl && !job.atsCanonicalUrl && !job.atsCanonicalEvidenceInvalidated);
+        const effectiveJob = preservingTransientEvidence
+          ? { ...job, atsCanonicalUrl: this.currentJob.atsCanonicalUrl, atsCanonicalForExternalJobId: this.currentJob.atsCanonicalForExternalJobId }
+          : job;
+        const canonicalEvidenceChanged = this.currentJob.atsCanonicalUrl !== effectiveJob.atsCanonicalUrl || this.currentJob.atsCanonicalForExternalJobId !== effectiveJob.atsCanonicalForExternalJobId;
+        if (hasBetterJobMetadata(this.currentJob, effectiveJob)) {
+          const merged = mergeJobMetadata(this.currentJob, effectiveJob);
           console.log(
             `[AppliedYet] metadata refresh: ${merged.company} - ${merged.location}`
           );
           this.currentJob = merged;
+          this.currentJob.atsCanonicalUrl = effectiveJob.atsCanonicalUrl;
+          this.currentJob.atsCanonicalForExternalJobId = effectiveJob.atsCanonicalForExternalJobId;
+          this.currentJob.atsCanonicalEvidenceInvalidated = effectiveJob.atsCanonicalEvidenceInvalidated;
           // Refresh widget internal job reference without altering subscription or mode
-          this.widget?.setState({
-            job: merged,
-          });
+          this.widget?.setState({ job: merged });
+        } else if (canonicalEvidenceChanged) {
+          this.currentJob = { ...this.currentJob, atsCanonicalUrl: effectiveJob.atsCanonicalUrl, atsCanonicalForExternalJobId: effectiveJob.atsCanonicalForExternalJobId };
+          this.widget?.setState({ job: this.currentJob });
         }
+        if (canonicalEvidenceChanged && this.isAuthenticated) this.subscribeToCurrentJob();
       } else {
         this.currentJob = job;
       }

@@ -21,6 +21,7 @@ function isConfirmedSubmissionSummary(app: Application): boolean {
 }
 
 export function isSubmittedApplication(app: Application): boolean {
+  if ("canonicalStatusConflict" in app && app.canonicalStatusConflict) return false;
   switch (app.status) {
     case "saved":
       // A Saved record is normally unsubmitted. A confirmed attempt is
@@ -51,7 +52,9 @@ function hasOfferEvidence(app: Application): boolean {
 }
 
 export function calculateApplicationConversionAnalytics(applications: Application[]): ConversionAnalytics {
-  const submittedApplications = applications.filter(isSubmittedApplication);
+  const submittedApplications = applications.filter((application) =>
+    !("canonicalStatusConflict" in application && application.canonicalStatusConflict) && isSubmittedApplication(application)
+  );
   const interviewApplications = submittedApplications.filter((app) => hasReachedInterview(app));
   const offerApplications = submittedApplications.filter(hasOfferEvidence);
   const interviewAndOffer = submittedApplications.filter((app) => hasReachedInterview(app) && hasOfferEvidence(app)).length;

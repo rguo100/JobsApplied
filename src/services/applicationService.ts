@@ -2,7 +2,7 @@ import {
   collection,
   doc,
   getDoc,
-  setDoc,
+  runTransaction,
   deleteDoc,
   onSnapshot,
   serverTimestamp,
@@ -14,19 +14,9 @@ import { db } from "../firebase/firestore";
 import { Application, ApplicationDocument, ApplicationStatus, getApplicationDocId } from "../types/application";
 import type { Job } from "../types/job";
 import { updateApplicationStatusTransaction } from "./applicationStatusTransaction";
-import { createApplicationSavePayload } from "./applicationSavePayload";
-import { resolveLinkedInPostingAtsIdentity, upsertAtsJob } from "./atsJobService";
+import { assertMarkAppliedPreservesExistingApplication, assertSavePreservesExistingApplication, createApplicationSavePayload } from "./applicationSavePayload";
+import { detectAtsJob } from "../content/atsDetection";
 import { confirmSubmissionAttempt, createSubmissionAttempt } from "./submissionAttemptService";
-
-async function ensureGreenhouseAtsJob(uid: string, job: Job): Promise<void> {
-  if (job.source !== "greenhouse") return;
-  await upsertAtsJob(uid, {
-    atsJobId: job.externalJobId,
-    canonicalUrl: job.url,
-    company: job.company,
-    title: job.title,
-  });
-}
 
 async function recordGreenhouseManualConfirmation(uid: string, job: Job): Promise<void> {
   if (job.source !== "greenhouse") return;
@@ -42,17 +32,19 @@ async function recordGreenhouseManualConfirmation(uid: string, job: Job): Promis
   await confirmSubmissionAttempt(uid, attemptId, { method: "manual" });
 }
 
-/** A previously verified discovery can safely decorate a later user-created
- * LinkedIn record. Non-resolved results intentionally leave it unlinked. */
-async function getVerifiedLinkedInAtsMetadata(uid: string, job: Job): Promise<Partial<Application>> {
-  if (job.source !== "linkedin") return {};
-  const resolution = await resolveLinkedInPostingAtsIdentity(uid, job.externalJobId);
-  if (resolution.kind !== "resolved") return {};
+/** Only a locally extracted strict URL may add canonical metadata during a
+ * user-initiated tracking operation. Discovery itself never writes. */
+function getVerifiedAtsMetadata(job: Job): Partial<Application> {
+  if (job.source === "linkedin" && job.atsCanonicalForExternalJobId !== job.externalJobId) return {};
+  const detection = detectAtsJob(job.atsCanonicalUrl || (job.source === "greenhouse" ? job.url : ""));
+  if (!detection) return {};
+  if (job.source === "greenhouse" && (detection.identity.provider !== "greenhouse" || detection.identity.canonicalId !== job.externalJobId)) return {};
   return {
     trackingVersion: 2,
-    atsJobId: resolution.identity.canonicalId,
-    atsProvider: resolution.identity.provider,
-    atsUrl: resolution.atsJob.canonicalUrl,
+    atsJobId: detection.identity.canonicalId,
+    atsProvider: detection.identity.provider,
+    atsUrl: detection.canonicalUrl,
+    atsDiscoveredAt: serverTimestamp() as any,
   };
 }
 
@@ -188,18 +180,19 @@ export async function saveApplication(
 
   try {
     const docRef = getApplicationDocRef(uid, application.source, application.externalJobId);
-    const existingSnap = await getDoc(docRef);
-    const existingApplication = existingSnap.exists()
-      ? (existingSnap.data() as Application)
-      : null;
-
-    const payload = createApplicationSavePayload(
-      application,
-      existingApplication,
-      serverTimestamp
-    );
-
-    await setDoc(docRef, payload, { merge: true });
+    await runTransaction(db, async (transaction) => {
+      const existingSnap = await transaction.get(docRef);
+      const existingApplication = existingSnap.exists() ? existingSnap.data() as Application : null;
+      assertSavePreservesExistingApplication(existingApplication);
+      const saveInput = { ...application };
+      if (existingApplication?.atsJobId && application.atsJobId === existingApplication.atsJobId) {
+        if (application.atsProvider && application.atsProvider !== existingApplication.atsProvider) throw new Error("Application has conflicting canonical provider metadata.");
+        if (application.atsUrl && existingApplication.atsUrl && application.atsUrl !== existingApplication.atsUrl) throw new Error("Application has conflicting canonical URL metadata.");
+        if (existingApplication.atsDiscoveredAt) delete saveInput.atsDiscoveredAt;
+      }
+      const payload = createApplicationSavePayload(saveInput, existingApplication, serverTimestamp);
+      transaction.set(docRef, payload, { merge: true });
+    });
   } catch (error) {
     console.error("AppliedYet: Failed to save application:", error);
     throw error;
@@ -218,58 +211,37 @@ export async function markJobAsApplied(uid: string, job: Job): Promise<void> {
     throw new Error("Cannot track job without valid externalJobId.");
   }
 
-  await ensureGreenhouseAtsJob(uid, job);
-  await recordGreenhouseManualConfirmation(uid, job);
-  const linkedInAtsMetadata = await getVerifiedLinkedInAtsMetadata(uid, job);
+  const atsMetadata = getVerifiedAtsMetadata(job);
   const docRef = getApplicationDocRef(uid, job.source, job.externalJobId);
-  const existingSnap = await getDoc(docRef);
-  const existingApplication = existingSnap.exists()
-    ? (existingSnap.data() as Application)
-    : null;
-  if (
-    existingApplication?.atsJobId &&
-    linkedInAtsMetadata.atsJobId &&
-    existingApplication.atsJobId !== linkedInAtsMetadata.atsJobId
-  ) {
-    throw new Error("Application is already linked to another ATS job.");
-  }
-
-  const existingCompany = existingApplication?.company;
-  const existingLocation = existingApplication?.location;
-  const existingTitle = existingApplication?.title;
-
-  const company = !isFallbackCompany(job.company)
-    ? job.company
-    : (!isFallbackCompany(existingCompany) ? existingCompany! : (job.company || "Unknown Company"));
-
-  const location = !isFallbackLocation(job.location)
-    ? job.location
-    : (!isFallbackLocation(existingLocation) ? existingLocation! : (job.location || "Location not specified"));
-
-  const title = !isFallbackTitle(job.title)
-    ? job.title
-    : (!isFallbackTitle(existingTitle) ? existingTitle! : (job.title || "Job Title"));
-
-  const payload: WithFieldValue<Application> = {
-    source: job.source,
-    externalJobId: job.externalJobId,
-    company,
-    title,
-    location,
-    url: job.url || existingApplication?.url || "",
-    status: "applied",
-    appliedAt: existingApplication?.appliedAt || serverTimestamp(),
-    createdAt: existingApplication?.createdAt || serverTimestamp(),
-    updatedAt: serverTimestamp(),
-    ...(job.source === "greenhouse" ? {
-      trackingVersion: 2,
-      atsJobId: job.externalJobId,
-      atsProvider: "greenhouse" as const,
-      atsUrl: job.url,
-    } : linkedInAtsMetadata),
-  };
-
-  await setDoc(docRef, payload, { merge: true });
+  await runTransaction(db, async (transaction) => {
+    const existingSnap = await transaction.get(docRef);
+    const existingApplication = existingSnap.exists() ? existingSnap.data() as Application : null;
+    assertMarkAppliedPreservesExistingApplication(existingApplication, atsMetadata.atsJobId);
+    if (existingApplication?.atsJobId && atsMetadata.atsJobId === existingApplication.atsJobId && (existingApplication.atsProvider !== atsMetadata.atsProvider || (existingApplication.atsUrl && atsMetadata.atsUrl !== existingApplication.atsUrl))) {
+      throw new Error("Application has conflicting canonical identity metadata.");
+    }
+    const payload: WithFieldValue<Application> = {
+      source: job.source,
+      externalJobId: job.externalJobId,
+      company: !isFallbackCompany(job.company) ? job.company : existingApplication?.company || job.company || "Unknown Company",
+      title: !isFallbackTitle(job.title) ? job.title : existingApplication?.title || job.title || "Job Title",
+      location: !isFallbackLocation(job.location) ? job.location : existingApplication?.location || job.location || "Location not specified",
+      url: job.url || existingApplication?.url || "",
+      status: "applied",
+      appliedAt: existingApplication?.appliedAt || serverTimestamp(),
+      createdAt: existingApplication?.createdAt || serverTimestamp(),
+      updatedAt: serverTimestamp(),
+      ...(atsMetadata.atsJobId ? {
+        trackingVersion: existingApplication?.trackingVersion || atsMetadata.trackingVersion,
+        atsJobId: existingApplication?.atsJobId || atsMetadata.atsJobId,
+        atsProvider: existingApplication?.atsProvider || atsMetadata.atsProvider,
+        atsUrl: existingApplication?.atsUrl || atsMetadata.atsUrl,
+        ...(existingApplication?.atsDiscoveredAt ? {} : { atsDiscoveredAt: atsMetadata.atsDiscoveredAt }),
+      } : {}),
+    };
+    transaction.set(docRef, payload, { merge: true });
+  });
+  await recordGreenhouseManualConfirmation(uid, job);
 }
 
 /**
@@ -284,8 +256,6 @@ export async function saveJobAsInProgress(uid: string, job: Job): Promise<void> 
     throw new Error("Cannot track job without valid externalJobId.");
   }
 
-  await ensureGreenhouseAtsJob(uid, job);
-  const linkedInAtsMetadata = await getVerifiedLinkedInAtsMetadata(uid, job);
   await saveApplication(uid, {
     source: job.source,
     externalJobId: job.externalJobId,
@@ -295,12 +265,7 @@ export async function saveJobAsInProgress(uid: string, job: Job): Promise<void> 
     url: job.url,
     status: "saved",
     appliedAt: null,
-    ...(job.source === "greenhouse" ? {
-      trackingVersion: 2,
-      atsJobId: job.externalJobId,
-      atsProvider: "greenhouse" as const,
-      atsUrl: job.url,
-    } : linkedInAtsMetadata),
+    ...getVerifiedAtsMetadata(job),
   });
 }
 

@@ -404,6 +404,13 @@ export class LinkedInWidget {
         </div>
       `;
     }
+    else if (mode === "error") {
+      contentHtml = `
+        <div class="header">
+          <div class="brand"><span>AppliedYet</span></div>
+        </div>
+      `;
+    }
     // STATE 2 — TRACKED APPLICATION
     else if (mode === "applied") {
       const resolvedDate = displayAppliedAt ?? application?.appliedAt;

@@ -73,5 +73,11 @@ export function mergeJobMetadata(current: Job, incoming: Job): Job {
     company: !isFallbackCompany(incoming.company) ? incoming.company : current.company,
     location: !isFallbackLocation(incoming.location) ? incoming.location : current.location,
     url: incoming.url || current.url,
+    ...(!incoming.atsCanonicalEvidenceInvalidated && !incoming.atsCanonicalUrl && current.atsCanonicalUrl && current.atsCanonicalForExternalJobId === current.externalJobId
+      ? { atsCanonicalUrl: current.atsCanonicalUrl, atsCanonicalForExternalJobId: current.atsCanonicalForExternalJobId }
+      : incoming.atsCanonicalUrl
+        ? { atsCanonicalUrl: incoming.atsCanonicalUrl, atsCanonicalForExternalJobId: incoming.atsCanonicalForExternalJobId }
+        : {}),
+    ...(incoming.atsCanonicalEvidenceInvalidated ? { atsCanonicalEvidenceInvalidated: true } : {}),
   };
 }

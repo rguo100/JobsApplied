@@ -1,0 +1,33 @@
+import assert from "node:assert/strict";
+import { CoalescedRefreshQueue } from "../coalescedRefreshQueue";
+
+const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+let count = 0;
+let active = 0;
+let maxActive = 0;
+let release: (() => void) | undefined;
+const queue = new CoalescedRefreshQueue(async () => {
+  count++;
+  active++;
+  maxActive = Math.max(maxActive, active);
+  if (count === 1) await new Promise<void>((resolve) => { release = resolve; });
+  active--;
+});
+queue.request();
+for (let i = 0; i < 100; i++) queue.request();
+await tick();
+assert.equal(count, 1, "a burst of initial listener notifications coalesces with the startup resolution");
+for (let i = 0; i < 100; i++) queue.request();
+release?.();
+await tick();
+await tick();
+assert.equal(count, 2, "updates during an in-flight read retain exactly one pending refresh");
+assert.equal(maxActive, 1, "full resolver refreshes never overlap");
+for (let i = 0; i < 100; i++) queue.request();
+await tick();
+assert.equal(count, 3, "a post-initial unchanged-notification burst creates one refresh");
+queue.dispose();
+queue.request();
+await tick();
+assert.equal(count, 3, "disposed subscriptions cannot publish another refresh");
+console.log("Resolver refresh coalescing tests passed.");

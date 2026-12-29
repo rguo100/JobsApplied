@@ -1,7 +1,7 @@
 import { strict as assert } from "node:assert";
 import { formatApplicationDate } from "../utils/formatApplicationDate";
 import { getApplicationIdentity, getApplicationDocId, Application, ApplicationStatus } from "../../types/application";
-import { deduplicateVerifiedAtsApplications, calculateSummaryCounts } from "../utils/dashboardFilter";
+import { deduplicateVerifiedAtsApplications, calculateSummaryCounts, applicationsMissingCanonicalIdentity } from "../utils/dashboardFilter";
 
 interface MockFirestoreTimestamp {
   seconds: number;
@@ -20,6 +20,21 @@ function createMockTimestamp(date: Date): MockFirestoreTimestamp {
 }
 
 console.log("Running Day 5 Web Dashboard unit tests...");
+
+{
+  const base = (source: Application["source"], externalJobId: string, metadata: Partial<Application> = {}): Application => ({
+    source, externalJobId, company: "Example", title: "Engineer", location: "Remote", url: "https://example.test/job",
+    status: "saved", appliedAt: null, createdAt: createMockTimestamp(new Date(0)) as any, updatedAt: createMockTimestamp(new Date(0)) as any,
+    ...metadata,
+  });
+  const missing = applicationsMissingCanonicalIdentity([
+    base("linkedin", "1"),
+    base("greenhouse", "greenhouse:board:2"),
+    base("linkedin", "3", { atsJobId: "ashby:org:00000000-0000-4000-8000-000000000003", atsProvider: "ashby" }),
+    base("web", "https://example.test/job"),
+  ]);
+  assert.deepEqual(missing.map((application) => application.externalJobId), ["1", "greenhouse:board:2"]);
+}
 
 // Test 1: Same Firebase user UID -> sees extension-created applications
 {
@@ -291,6 +306,18 @@ console.log("Running Day 5 Web Dashboard unit tests...");
   const visible = deduplicateVerifiedAtsApplications([linkedIn, greenhouse, unrelated]);
   assert.equal(visible.length, 2, "Linked ATS representations must not create duplicate rows");
   assert.equal(calculateSummaryCounts(visible).total, 2, "Linked ATS representations must not inflate statistics");
+  const lifecycleLinked = { ...linkedIn, status: "applied" as const };
+  const lifecycleGreenhouse = { ...greenhouse, status: "rejected" as const, appliedAt: later };
+  const selectedLifecycle = deduplicateVerifiedAtsApplications([lifecycleLinked, lifecycleGreenhouse]);
+  assert.equal(selectedLifecycle.length, 1);
+  assert.equal(selectedLifecycle[0].status, "rejected", "Dashboard deduplication uses the shared canonical lifecycle selector");
+  assert.equal(selectedLifecycle[0].source, "greenhouse", "the existing appliedAt-based representative selection is preserved");
+  assert.equal("canonicalStatusInherited" in selectedLifecycle[0] && selectedLifecycle[0].canonicalStatusInherited, true, "canonical multi-record rows are read-only");
+  const incompatible = deduplicateVerifiedAtsApplications([
+    { ...lifecycleLinked, status: "offer" as const }, lifecycleGreenhouse,
+  ]);
+  assert.equal("canonicalStatusConflict" in incompatible[0] && incompatible[0].canonicalStatusConflict, true, "Dashboard preserves incompatible canonical outcomes as ambiguous");
+  assert.equal(calculateSummaryCounts(incompatible).rejected, 0, "ambiguous canonical outcomes do not count a representative status");
   const ashbyLinkedA: Application = { ...linkedIn, externalJobId: "456", atsProvider: "ashby", atsJobId: "ashby:baseten:fb886b59-fdc3-4315-a9b3-c49808bcd2ce" };
   const ashbyLinkedB: Application = { ...ashbyLinkedA, externalJobId: "457", updatedAt: later };
   assert.equal(deduplicateVerifiedAtsApplications([ashbyLinkedA, ashbyLinkedB]).length, 1, "Verified non-Greenhouse identities deduplicate by canonical ATS identity");

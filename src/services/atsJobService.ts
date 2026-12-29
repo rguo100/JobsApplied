@@ -22,10 +22,31 @@ import {
 import { Application, ApplicationDocument, getApplicationDocId } from "../types/application";
 
 const MAX_REVERSE_ASSOCIATIONS = 25;
-const MAX_CONTEXT_LINKED_POSTINGS = 50;
 const MAX_CONTEXT_METADATA_MATCHES = 100;
-let repositoryTestContext: { firestore: Firestore } | null = null;
-export function setAtsJobRepositoryTestContext(context: { firestore: Firestore } | null): void { repositoryTestContext = context; }
+export type AtsRepositoryOperation = {
+  kind: "document-read" | "query-read" | "transaction-read" | "transaction-write";
+  path?: string;
+  candidateCount?: number;
+  returnedDocumentCount?: number;
+};
+let repositoryTestContext: {
+  firestore: Firestore;
+  onOperation?: (operation: AtsRepositoryOperation) => void;
+} | null = null;
+export function setAtsJobRepositoryTestContext(context: {
+  firestore: Firestore;
+  onOperation?: (operation: AtsRepositoryOperation) => void;
+} | null): void { repositoryTestContext = context; }
+function recordRepositoryOperation(
+  kind: AtsRepositoryOperation["kind"],
+  path?: string,
+  details: Pick<AtsRepositoryOperation, "candidateCount" | "returnedDocumentCount"> = {},
+): AtsRepositoryOperation | undefined {
+  if (!repositoryTestContext?.onOperation) return undefined;
+  const operation = { kind, path, ...details };
+  repositoryTestContext.onOperation(operation);
+  return operation;
+}
 
 export type LinkedInAtsIdentityResolution =
   | { kind: "resolved"; identity: ReturnType<typeof parseAtsJobId>; atsJob: AtsJob }
@@ -71,28 +92,38 @@ function nonEmpty(value: string | undefined): string | undefined {
   return trimmed ? trimmed : undefined;
 }
 
+function atsServiceError(message: string, code: string): Error {
+  return Object.assign(new Error(message), { code });
+}
+
 function uniquePostingIds(ids: string[] = []): string[] {
   return [...new Set(ids.map((id) => id.trim()).filter(Boolean))];
 }
 
-function isCanonicalAtsJob(data: unknown, documentId: string, postingId?: string): data is AtsJob {
-  if (!data || typeof data !== "object") return false;
+function canonicalAtsJobFailedConditions(data: unknown, documentId: string, postingId?: string): string[] {
+  if (!data || typeof data !== "object") return ["association_document_not_object"];
   const candidate = data as Partial<AtsJob>;
-  try {
-    if (typeof candidate.atsJobId !== "string" || typeof candidate.provider !== "string") return false;
-    const identity = parseAtsJobId(candidate.atsJobId);
-    if (
-      identity.documentId !== documentId ||
-      candidate.provider !== identity.provider ||
-      candidate.boardToken !== identity.boardToken ||
-      candidate.jobId !== identity.jobId ||
-      typeof candidate.canonicalUrl !== "string" || !isCanonicalAtsUrl(identity, candidate.canonicalUrl) ||
-      !Array.isArray(candidate.linkedInPostingIds)
-    ) return false;
-    return postingId === undefined || candidate.linkedInPostingIds.includes(postingId);
-  } catch {
-    return false;
+  const failed: string[] = [];
+  if (typeof candidate.atsJobId !== "string") failed.push("ats_job_id_missing_or_invalid");
+  let identity: ReturnType<typeof parseAtsJobId> | undefined;
+  if (typeof candidate.atsJobId === "string") {
+    try { identity = parseAtsJobId(candidate.atsJobId); } catch { failed.push("canonical_ats_id_invalid"); }
   }
+  if (typeof candidate.provider !== "string") failed.push("provider_missing_or_invalid");
+  if (identity) {
+    if (identity.documentId !== documentId) failed.push("association_document_id_mismatch");
+    if (candidate.provider !== identity.provider) failed.push("provider_mismatch");
+    if (candidate.boardToken !== identity.boardToken) failed.push("tenant_mismatch");
+    if (candidate.jobId !== identity.jobId) failed.push("job_id_mismatch");
+    if (typeof candidate.canonicalUrl !== "string" || !isCanonicalAtsUrl(identity, candidate.canonicalUrl)) failed.push("canonical_url_mismatch_or_invalid");
+  }
+  if (!Array.isArray(candidate.linkedInPostingIds)) failed.push("linked_posting_ids_missing_or_invalid");
+  else if (postingId !== undefined && !candidate.linkedInPostingIds.includes(postingId)) failed.push("posting_id_not_associated");
+  return failed;
+}
+
+function isCanonicalAtsJob(data: unknown, documentId: string, postingId?: string): data is AtsJob {
+  return canonicalAtsJobFailedConditions(data, documentId, postingId).length === 0;
 }
 
 function isLinkedInApplicationForPosting(data: unknown, postingId: string): data is Application {
@@ -101,13 +132,30 @@ function isLinkedInApplicationForPosting(data: unknown, postingId: string): data
   return candidate.source === "linkedin" && candidate.externalJobId === postingId;
 }
 
-function hasVerifiedCanonicalMetadata(data: unknown, atsJobId: string): data is Application {
-  if (!data || typeof data !== "object") return false;
+function canonicalApplicationMetadataFailedConditions(data: unknown, documentId: string, atsJobId: string): string[] {
+  if (!data || typeof data !== "object") return ["application_document_not_object"];
   const candidate = data as Partial<Application>;
   try {
     const identity = parseAtsJobId(atsJobId);
-    return candidate.atsProvider === identity.provider && candidate.atsJobId === identity.canonicalId && candidate.source === "linkedin";
-  } catch { return false; }
+    const failed: string[] = [];
+    if (candidate.atsProvider !== identity.provider) failed.push("ats_provider_mismatch");
+    if (candidate.atsJobId !== identity.canonicalId) failed.push("ats_job_id_mismatch");
+    if (candidate.atsUrl !== undefined && (typeof candidate.atsUrl !== "string" || !isCanonicalAtsUrl(identity, candidate.atsUrl))) failed.push("ats_url_mismatch");
+    if (candidate.source === "linkedin") {
+      if (typeof candidate.externalJobId !== "string") failed.push("linkedin_external_job_id_missing_or_invalid");
+      else if (documentId !== getApplicationDocId("linkedin", candidate.externalJobId)) failed.push("linkedin_document_id_mismatch");
+      return failed;
+    }
+    // A direct Greenhouse application can also appear in the canonical ATS
+    // metadata query. Accept it only at its deterministic source document and
+    // when its external identity is the same canonical Greenhouse job.
+    if (identity.provider !== "greenhouse") failed.push("direct_greenhouse_identity_used_for_non_greenhouse_provider");
+    if (candidate.source !== "greenhouse") failed.push("application_source_unsupported_for_canonical_identity");
+    if (candidate.externalJobId !== identity.canonicalId) failed.push("greenhouse_external_job_id_mismatch");
+    if (documentId !== getApplicationDocId("greenhouse", identity.canonicalId)) failed.push("greenhouse_document_id_mismatch");
+    return failed;
+  } catch { return ["canonical_identity_invalid"];
+  }
 }
 
 function applicationDocument(snapshot: { id: string; data: () => unknown }): ApplicationDocument {
@@ -159,13 +207,15 @@ export async function getApplicationForStatusResolution(
   externalJobId: string,
 ): Promise<Application | null> {
   const firestore = requireDb(uid);
-  const snapshot = await getDoc(doc(
+  const ref = doc(
     firestore,
     "users",
     uid,
     "applications",
     getApplicationDocId(source, externalJobId),
-  ));
+  );
+  recordRepositoryOperation("document-read", ref.path);
+  const snapshot = await getDoc(ref);
   return snapshot.exists() ? snapshot.data() as Application : null;
 }
 
@@ -191,13 +241,14 @@ export async function upsertAtsJob(uid: string, input: AtsJobUpsertInput): Promi
  */
 export async function resolveLinkedInPostingAtsIdentity(
   uid: string,
-  linkedInPostingId: string
+  linkedInPostingId: string,
 ): Promise<LinkedInAtsIdentityResolution> {
   const postingId = linkedInPostingId.trim();
   if (!postingId) return { kind: "unresolved" };
 
   try {
     const firestore = requireDb(uid);
+    recordRepositoryOperation("query-read", `users/${uid}/atsJobs:linkedInPostingIds`);
     const snapshot = await getDocs(query(
       collection(firestore, "users", uid, "atsJobs"),
       where("linkedInPostingIds", "array-contains", postingId),
@@ -223,82 +274,45 @@ export async function resolveLinkedInPostingAtsIdentity(
   }
 }
 
-/**
- * Reads, but never merges, the application records reliably evidenced by one
- * canonical ATS identity. Bounded reads intentionally report incomplete
- * rather than claiming absence after truncation.
- */
+/** Reads only application records carrying this verified canonical identity.
+ * Historical association indexes and linked posting IDs are deliberately not
+ * part of ordinary status resolution. */
 export async function getCanonicalApplicationContext(
   uid: string,
-  atsJobId: string
+  atsJobId: string,
+  preloadedApplication?: ApplicationDocument,
 ): Promise<CanonicalApplicationContext> {
   const identity = parseAtsJobId(atsJobId);
   try {
     const firestore = requireDb(uid);
-    const atsRef = doc(firestore, "users", uid, "atsJobs", identity.documentId);
-    const directRef = doc(firestore, "users", uid, "applications", getApplicationDocId("greenhouse", identity.canonicalId));
-    const [atsSnapshot, directSnapshot, metadataSnapshot] = await Promise.all([
-      getDoc(atsRef),
-      getDoc(directRef),
-      getDocs(query(
-        collection(firestore, "users", uid, "applications"),
-        where("atsJobId", "==", identity.canonicalId),
-        limit(MAX_CONTEXT_METADATA_MATCHES)
-      )),
-    ]);
-
-    const atsJob = atsSnapshot.exists() ? (isCanonicalAtsJob(atsSnapshot.data(), atsSnapshot.id) ? atsSnapshot.data() as AtsJob : null) : null;
-    if (atsSnapshot.exists() && !atsJob) {
-      return { kind: "incomplete", identity, atsJob: null, applications: [], reason: "The canonical ATS association was malformed." };
-    }
-    const metadataTruncated = metadataSnapshot.size === MAX_CONTEXT_METADATA_MATCHES;
-    const linkedPostingsTruncated = Boolean(atsJob && atsJob.linkedInPostingIds.length > MAX_CONTEXT_LINKED_POSTINGS);
-
-    const linkedPostingIds = atsJob?.linkedInPostingIds.slice(0, MAX_CONTEXT_LINKED_POSTINGS) || [];
-    const linkedSnapshots = atsJob
-      ? await Promise.all(linkedPostingIds.map((postingId) => getDoc(doc(
-        firestore, "users", uid, "applications", getApplicationDocId("linkedin", postingId)
-      ))))
-      : [];
+    const snapshot = await (recordRepositoryOperation("query-read", `users/${uid}/applications:atsJobId`), getDocs(query(
+      collection(firestore, "users", uid, "applications"),
+      where("atsJobId", "==", identity.canonicalId),
+      limit(MAX_CONTEXT_METADATA_MATCHES),
+    )));
     const applications = new Map<string, ApplicationDocument>();
-    let invalidDirect = false;
-    if (directSnapshot.exists()) {
-      const direct = directSnapshot.data();
-      if (
-        identity.provider === "greenhouse" && direct.source === "greenhouse" &&
-        direct.externalJobId === identity.canonicalId &&
-        (!direct.atsJobId || (direct.atsProvider === identity.provider && direct.atsJobId === identity.canonicalId))
-      ) {
-        applications.set(directSnapshot.id, applicationDocument(directSnapshot));
-      } else {
-        invalidDirect = true;
-      }
-    }
-    for (const snapshot of linkedSnapshots) {
-      if (!snapshot.exists()) continue;
-      const postingId = linkedPostingIds.find((id) => getApplicationDocId("linkedin", id) === snapshot.id);
-      if (postingId && isLinkedInApplicationForPosting(snapshot.data(), postingId)) {
-        applications.set(snapshot.id, applicationDocument(snapshot));
-      }
-    }
     let invalidMetadata = false;
-    for (const snapshot of metadataSnapshot.docs) {
-      if (hasVerifiedCanonicalMetadata(snapshot.data(), identity.canonicalId)) {
-        applications.set(snapshot.id, applicationDocument(snapshot));
-      } else {
+    for (const candidate of snapshot.docs) {
+      if (canonicalApplicationMetadataFailedConditions(candidate.data(), candidate.id, identity.canonicalId).length) {
         invalidMetadata = true;
+      } else {
+        applications.set(candidate.id, applicationDocument(candidate));
       }
     }
-    if (metadataTruncated || linkedPostingsTruncated || invalidMetadata || invalidDirect) {
-      const reasons = [
-        metadataTruncated && "Too many application records matched this ATS identity.",
-        linkedPostingsTruncated && "Too many linked LinkedIn postings to resolve safely.",
-        invalidMetadata && "An application had contradictory ATS metadata.",
-        invalidDirect && "The direct ATS application had contradictory identity metadata.",
-      ].filter(Boolean).join(" ");
-      return { kind: "incomplete", identity, atsJob, applications: [...applications.values()], reason: reasons };
+    // A Level 2 direct read is already verified evidence. Reuse it if it has
+    // canonical metadata but was not present in this query snapshot.
+    if (preloadedApplication) {
+      const failures = canonicalApplicationMetadataFailedConditions(preloadedApplication, preloadedApplication.documentId, identity.canonicalId);
+      if (failures.length) invalidMetadata = true;
+      else applications.set(preloadedApplication.documentId, preloadedApplication);
     }
-    return { kind: "complete", identity, atsJob, applications: [...applications.values()] };
+    if (snapshot.size === MAX_CONTEXT_METADATA_MATCHES) {
+      return { kind: "incomplete", identity, atsJob: null, applications: [...applications.values()], reason: "Too many application records matched this ATS identity." };
+    }
+    if (invalidMetadata) {
+      return { kind: "incomplete", identity, atsJob: null, applications: [...applications.values()], reason: "An application had contradictory ATS metadata." };
+    }
+    return { kind: "complete", identity, atsJob: null, applications: [...applications.values()] };
   } catch (error) {
     return { kind: "error", identity, error: error instanceof Error ? error : new Error("Failed to load canonical application context.") };
   }
@@ -308,12 +322,14 @@ export async function linkLinkedInPostingToAtsJob(
   uid: string,
   linkedInPostingId: string,
   input: AtsJobUpsertInput
-): Promise<void> {
+): Promise<"linked" | "already_linked"> {
   const firestore = requireDb(uid);
   const postingId = linkedInPostingId.trim();
-  if (!postingId) throw new Error("LinkedIn posting ID is required.");
+  if (!postingId) throw atsServiceError("LinkedIn posting ID is required.", "invalid-argument");
 
   const identity = parseAtsJobId(input.atsJobId);
+  const canonicalUrl = nonEmpty(input.canonicalUrl);
+  if (canonicalUrl && !isCanonicalAtsUrl(identity, canonicalUrl)) throw atsServiceError("Canonical ATS URL does not match identity.", "invalid-argument");
   const atsRef = doc(firestore, "users", uid, "atsJobs", identity.documentId);
   const postingRef = doc(
     firestore,
@@ -323,41 +339,64 @@ export async function linkLinkedInPostingToAtsJob(
     getApplicationDocId("linkedin", postingId)
   );
 
-  await runTransaction(firestore, async (transaction) => {
-    const [atsSnapshot, postingSnapshot] = await Promise.all([
-      transaction.get(atsRef),
-      transaction.get(postingRef),
-    ]);
+  return runTransaction(firestore, async (transaction) => {
+    recordRepositoryOperation("transaction-read", atsRef.path);
+    recordRepositoryOperation("transaction-read", postingRef.path);
+    // Firestore Lite transaction reads are kept sequential so both snapshots
+    // are bound to the same transaction attempt before write decisions.
+    const atsSnapshot = await transaction.get(atsRef);
+    const postingSnapshot = await transaction.get(postingRef);
     if (atsSnapshot.exists() && !isCanonicalAtsJob(atsSnapshot.data(), atsSnapshot.id)) {
-      throw new Error("Stored ATS association is invalid.");
+      throw atsServiceError("Stored ATS association is invalid.", "identity-conflict");
     }
     const currentAtsJobId = postingSnapshot.exists() ? postingSnapshot.get("atsJobId") : null;
     if (currentAtsJobId && currentAtsJobId !== identity.canonicalId) {
-      throw new Error("LinkedIn posting is already linked to another ATS job.");
+      throw atsServiceError("LinkedIn posting is already linked to another ATS job.", "identity-conflict");
     }
 
     const existing = atsSnapshot.exists() ? (atsSnapshot.data() as AtsJob) : null;
-    transaction.set(
-      atsRef,
-      createAtsJobUpsertPayload(
-        { ...input, linkedInPostingIds: [postingId] },
-        existing,
-        serverTimestamp()
-      )
-    );
-
-    const postingUpdate: Record<string, unknown> = {
-      trackingVersion: 2,
-      atsJobId: identity.canonicalId,
-      atsProvider: identity.provider,
-      atsDiscoveredAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    };
     const atsUrl = nonEmpty(input.canonicalUrl);
-    if (atsUrl) postingUpdate.atsUrl = atsUrl;
+    if (postingSnapshot.exists()) {
+      const storedProvider = postingSnapshot.get("atsProvider");
+      if ((storedProvider && storedProvider !== identity.provider) ||
+          (postingSnapshot.get("atsUrl") && !isCanonicalAtsUrl(identity, String(postingSnapshot.get("atsUrl"))))) {
+        throw atsServiceError("LinkedIn application has conflicting ATS metadata.", "identity-conflict");
+      }
+    }
+    // This same strict validator checks provider/tenant/job/url/document ID and
+    // exact posting membership, so a valid existing association is a true no-op.
+    const associationAlreadyCorrect = atsSnapshot.exists() && isCanonicalAtsJob(atsSnapshot.data(), atsSnapshot.id, postingId);
+    const needsAtsWrite = !associationAlreadyCorrect;
+    if (needsAtsWrite) {
+      recordRepositoryOperation("transaction-write", atsRef.path);
+      transaction.set(atsRef, createAtsJobUpsertPayload(
+        { ...input, linkedInPostingIds: [postingId] }, existing, serverTimestamp()
+      ));
+    }
+
+    const existingPostingAtsUrl = postingSnapshot.exists() ? nonEmpty(postingSnapshot.get("atsUrl")) : undefined;
+    const postingMetadataValid = postingSnapshot.exists() &&
+      postingSnapshot.get("trackingVersion") === 2 &&
+      postingSnapshot.get("atsJobId") === identity.canonicalId &&
+      postingSnapshot.get("atsProvider") === identity.provider &&
+      (!atsUrl || existingPostingAtsUrl === atsUrl) &&
+      postingSnapshot.get("atsDiscoveredAt") != null;
+    const postingNeedsEnrichment = postingSnapshot.exists() && !postingMetadataValid;
+    if (postingNeedsEnrichment) {
+      const postingUpdate: Record<string, unknown> = {
+        trackingVersion: 2,
+        atsJobId: identity.canonicalId,
+        atsProvider: identity.provider,
+        atsDiscoveredAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      if (atsUrl) postingUpdate.atsUrl = atsUrl;
+      recordRepositoryOperation("transaction-write", postingRef.path);
+      transaction.update(postingRef, postingUpdate);
+    }
     // Discovery confirms a posting-to-ATS relationship, not an application.
     // Do not create a LinkedIn application document just to store this link.
-    if (postingSnapshot.exists()) transaction.update(postingRef, postingUpdate);
+    return needsAtsWrite || postingNeedsEnrichment ? "linked" : "already_linked";
   });
 }
 

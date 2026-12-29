@@ -44,6 +44,10 @@ export interface Application {
  */
 export interface ApplicationDocument extends Application {
   readonly documentId: string;
+  /** Transient Dashboard-only marker; never persisted to Firestore. */
+  readonly canonicalStatusConflict?: boolean;
+  /** Transient Dashboard marker for a canonical effective status that differs from the stored representative status. */
+  readonly canonicalStatusInherited?: boolean;
 }
 
 /**

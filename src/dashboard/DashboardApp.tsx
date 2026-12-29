@@ -25,6 +25,7 @@ import {
 } from "./dashboardLifecycle";
 import {
   ApplicationDateFilter,
+  applicationsMissingCanonicalIdentity,
   SortOption,
   calculateSummaryCounts,
   deduplicateVerifiedAtsApplications,
@@ -114,6 +115,8 @@ export const DashboardApp: React.FC = () => {
       dateFilter,
     });
   }, [applications, searchQuery, statusFilter, companyFilter, sortBy, dateFilter]);
+
+  const missingCanonicalMetadata = useMemo(() => applicationsMissingCanonicalIdentity(applications), [applications]);
 
   const handleClearFilters = useCallback(() => {
     setSearchQuery("");
@@ -451,6 +454,15 @@ export const DashboardApp: React.FC = () => {
           {/* Existing Applications view statistics remain unfiltered. */}
           <SummaryCards counts={summaryCounts} />
           <ConversionAnalytics analytics={conversionAnalytics} />
+          {missingCanonicalMetadata.length > 0 && <details className="mt-4 rounded-lg border border-slate-200 bg-white px-4 py-3 text-sm">
+            <summary className="cursor-pointer font-medium text-slate-700">Missing Canonical Identity ({missingCanonicalMetadata.length})</summary>
+            <p className="mt-2 text-xs text-slate-500">Based on the loaded application records. LinkedIn records without ATS metadata may be Easy Apply or may lack verified external destination evidence. No repair is performed here.</p>
+            <ul className="mt-2 divide-y divide-slate-100">
+              {missingCanonicalMetadata.map((app) => <li key={app.documentId} className="py-2 text-xs text-slate-700">
+                <span className="font-medium">{app.company} · {app.title}</span><span className="ml-2 text-slate-500">{app.documentId} · {app.status} · {app.source === "linkedin" ? "LinkedIn identity not recorded" : "Greenhouse canonical metadata not recorded"}</span>
+              </li>)}
+            </ul>
+          </details>}
         </>}
 
         {activeView === "applications" && (SHOW_BACKFILL_PREVIEW || SHOW_BACKFILL_POC) && <section className="mt-6 rounded-xl border border-violet-200 bg-white p-5 shadow-xs">
