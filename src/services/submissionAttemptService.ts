@@ -4,9 +4,9 @@ import {
   getDoc,
   runTransaction,
   serverTimestamp,
-} from "firebase/firestore";
+} from "firebase/firestore/lite";
 import { isFirebaseConfigured } from "../firebase/appConfig";
-import { db } from "../firebase/firestore";
+import { profileDb } from "../firebase/firestore";
 import { parseAtsJobId } from "../types/ats";
 import type {
   SubmissionAttempt,
@@ -22,10 +22,10 @@ const ALLOWED_TRANSITIONS: Record<SubmissionAttemptStatus, SubmissionAttemptStat
 };
 
 function requireDb(uid: string) {
-  if (!isFirebaseConfigured() || !db || !uid) {
+  if (!isFirebaseConfigured() || !profileDb || !uid) {
     throw new Error("Firebase is not configured or user is unauthenticated.");
   }
-  return db;
+  return profileDb;
 }
 
 export function assertSubmissionTransition(

@@ -2,15 +2,19 @@ import {
   collection,
   doc,
   getDoc,
-  runTransaction,
-  deleteDoc,
   onSnapshot,
-  serverTimestamp,
   Timestamp,
-  WithFieldValue,
 } from "firebase/firestore";
+import {
+  deleteDoc as liteDeleteDoc,
+  doc as liteDoc,
+  runTransaction as liteRunTransaction,
+  serverTimestamp as liteServerTimestamp,
+  type Firestore as LiteFirestore,
+  type WithFieldValue,
+} from "firebase/firestore/lite";
 import { isFirebaseConfigured } from "../firebase/appConfig";
-import { db } from "../firebase/firestore";
+import { db, profileDb } from "../firebase/firestore";
 import { Application, ApplicationDocument, ApplicationStatus, getApplicationDocId } from "../types/application";
 import type { Job } from "../types/job";
 import { updateApplicationStatusTransaction } from "./applicationStatusTransaction";
@@ -44,7 +48,7 @@ function getVerifiedAtsMetadata(job: Job): Partial<Application> {
     atsJobId: detection.identity.canonicalId,
     atsProvider: detection.identity.provider,
     atsUrl: detection.canonicalUrl,
-    atsDiscoveredAt: serverTimestamp() as any,
+    atsDiscoveredAt: liteServerTimestamp() as any,
   };
 }
 
@@ -88,6 +92,16 @@ function getApplicationDocumentIdRef(uid: string, documentId: string) {
     throw new Error("User ID and application document ID are required to access applications.");
   }
   return doc(db, "users", uid, "applications", documentId);
+}
+
+function getMutationApplicationRef(firestore: LiteFirestore, uid: string, source: string, externalJobId: string) {
+  if (!uid || !externalJobId) throw new Error("User ID and external job ID are required to access applications.");
+  return liteDoc(firestore, "users", uid, "applications", getApplicationDocId(source, externalJobId));
+}
+
+function getMutationApplicationDocumentIdRef(firestore: LiteFirestore, uid: string, documentId: string) {
+  if (!uid || !documentId) throw new Error("User ID and application document ID are required to access applications.");
+  return liteDoc(firestore, "users", uid, "applications", documentId);
 }
 
 /**
@@ -174,29 +188,38 @@ export async function saveApplication(
     updatedAt?: Timestamp;
   }
 ): Promise<void> {
-  if (!isFirebaseConfigured() || !db || !uid) {
+  if (!isFirebaseConfigured() || !profileDb || !uid) {
     throw new Error("Firebase is not configured or user is unauthenticated.");
   }
 
   try {
-    const docRef = getApplicationDocRef(uid, application.source, application.externalJobId);
-    await runTransaction(db, async (transaction) => {
-      const existingSnap = await transaction.get(docRef);
-      const existingApplication = existingSnap.exists() ? existingSnap.data() as Application : null;
-      assertSavePreservesExistingApplication(existingApplication);
-      const saveInput = { ...application };
-      if (existingApplication?.atsJobId && application.atsJobId === existingApplication.atsJobId) {
-        if (application.atsProvider && application.atsProvider !== existingApplication.atsProvider) throw new Error("Application has conflicting canonical provider metadata.");
-        if (application.atsUrl && existingApplication.atsUrl && application.atsUrl !== existingApplication.atsUrl) throw new Error("Application has conflicting canonical URL metadata.");
-        if (existingApplication.atsDiscoveredAt) delete saveInput.atsDiscoveredAt;
-      }
-      const payload = createApplicationSavePayload(saveInput, existingApplication, serverTimestamp);
-      transaction.set(docRef, payload, { merge: true });
-    });
+    await saveApplicationWithLiteTransaction(profileDb, uid, application);
   } catch (error) {
     console.error("AppliedYet: Failed to save application:", error);
     throw error;
   }
+}
+
+/** Shared MV3-safe transaction used by Save In Progress and Save actions. */
+export async function saveApplicationWithLiteTransaction(
+  firestore: LiteFirestore,
+  uid: string,
+  application: Omit<Application, "createdAt" | "updatedAt"> & { createdAt?: Timestamp; updatedAt?: Timestamp },
+): Promise<void> {
+  const docRef = getMutationApplicationRef(firestore, uid, application.source, application.externalJobId);
+  await liteRunTransaction(firestore, async (transaction) => {
+    const existingSnap = await transaction.get(docRef);
+    const existingApplication = existingSnap.exists() ? existingSnap.data() as Application : null;
+    assertSavePreservesExistingApplication(existingApplication);
+    const saveInput = { ...application };
+    if (existingApplication?.atsJobId && application.atsJobId === existingApplication.atsJobId) {
+      if (application.atsProvider && existingApplication.atsProvider && application.atsProvider !== existingApplication.atsProvider) throw new Error("Application has conflicting canonical provider metadata.");
+      if (application.atsUrl && existingApplication.atsUrl && application.atsUrl !== existingApplication.atsUrl) throw new Error("Application has conflicting canonical URL metadata.");
+      if (existingApplication.atsDiscoveredAt) delete saveInput.atsDiscoveredAt;
+    }
+    const payload = createApplicationSavePayload(saveInput, existingApplication, liteServerTimestamp);
+    transaction.set(docRef, payload, { merge: true });
+  });
 }
 
 /**
@@ -204,16 +227,23 @@ export async function saveApplication(
  * Conforms to Day 3 core workflow requirements.
  */
 export async function markJobAsApplied(uid: string, job: Job): Promise<void> {
-  if (!isFirebaseConfigured() || !db || !uid) {
+  if (!isFirebaseConfigured() || !profileDb || !uid) {
     throw new Error("Firebase is not configured or user is unauthenticated.");
   }
   if (!job.externalJobId) {
     throw new Error("Cannot track job without valid externalJobId.");
   }
 
+  await markApplicationAsAppliedWithLiteTransaction(profileDb, uid, job);
+  await recordGreenhouseManualConfirmation(uid, job);
+}
+
+/** Shared MV3-safe transaction for the explicit Mark as Applied action. */
+export async function markApplicationAsAppliedWithLiteTransaction(firestore: LiteFirestore, uid: string, job: Job): Promise<void> {
+  if (!job.externalJobId) throw new Error("Cannot track job without valid externalJobId.");
   const atsMetadata = getVerifiedAtsMetadata(job);
-  const docRef = getApplicationDocRef(uid, job.source, job.externalJobId);
-  await runTransaction(db, async (transaction) => {
+  const docRef = getMutationApplicationRef(firestore, uid, job.source, job.externalJobId);
+  await liteRunTransaction(firestore, async (transaction) => {
     const existingSnap = await transaction.get(docRef);
     const existingApplication = existingSnap.exists() ? existingSnap.data() as Application : null;
     assertMarkAppliedPreservesExistingApplication(existingApplication, atsMetadata.atsJobId);
@@ -228,9 +258,9 @@ export async function markJobAsApplied(uid: string, job: Job): Promise<void> {
       location: !isFallbackLocation(job.location) ? job.location : existingApplication?.location || job.location || "Location not specified",
       url: job.url || existingApplication?.url || "",
       status: "applied",
-      appliedAt: existingApplication?.appliedAt || serverTimestamp(),
-      createdAt: existingApplication?.createdAt || serverTimestamp(),
-      updatedAt: serverTimestamp(),
+      appliedAt: existingApplication?.appliedAt || liteServerTimestamp(),
+      createdAt: existingApplication?.createdAt || liteServerTimestamp(),
+      updatedAt: liteServerTimestamp(),
       ...(atsMetadata.atsJobId ? {
         trackingVersion: existingApplication?.trackingVersion || atsMetadata.trackingVersion,
         atsJobId: existingApplication?.atsJobId || atsMetadata.atsJobId,
@@ -241,7 +271,6 @@ export async function markJobAsApplied(uid: string, job: Job): Promise<void> {
     };
     transaction.set(docRef, payload, { merge: true });
   });
-  await recordGreenhouseManualConfirmation(uid, job);
 }
 
 /**
@@ -249,7 +278,7 @@ export async function markJobAsApplied(uid: string, job: Job): Promise<void> {
  * appliedAt: only an explicit Mark as Applied confirmation can do that.
  */
 export async function saveJobAsInProgress(uid: string, job: Job): Promise<void> {
-  if (!isFirebaseConfigured() || !db || !uid) {
+  if (!isFirebaseConfigured() || !profileDb || !uid) {
     throw new Error("Firebase is not configured or user is unauthenticated.");
   }
   if (!job.externalJobId) {
@@ -278,12 +307,12 @@ export async function updateApplicationStatus(
   externalJobId: string,
   status: ApplicationStatus
 ): Promise<void> {
-  if (!isFirebaseConfigured() || !db || !uid) {
+  if (!isFirebaseConfigured() || !profileDb || !uid) {
     throw new Error("Firebase is not configured or user is unauthenticated.");
   }
 
   try {
-    const docRef = getApplicationDocRef(uid, source, externalJobId);
+    const docRef = getMutationApplicationRef(profileDb, uid, source, externalJobId);
     await updateApplicationStatusAtRef(docRef, status);
   } catch (error) {
     console.error("AppliedYet: Failed to update application status:", error);
@@ -297,20 +326,20 @@ export async function updateApplicationStatusByDocumentId(
   documentId: string,
   status: ApplicationStatus
 ): Promise<void> {
-  if (!isFirebaseConfigured() || !db || !uid) {
+  if (!isFirebaseConfigured() || !profileDb || !uid) {
     throw new Error("Firebase is not configured or user is unauthenticated.");
   }
 
-  const docRef = getApplicationDocumentIdRef(uid, documentId);
+  const docRef = getMutationApplicationDocumentIdRef(profileDb, uid, documentId);
   await updateApplicationStatusAtRef(docRef, status);
 }
 
 async function updateApplicationStatusAtRef(
-  docRef: ReturnType<typeof getApplicationDocRef>,
+  docRef: ReturnType<typeof getMutationApplicationRef>,
   status: ApplicationStatus,
 ): Promise<void> {
-  if (!db) throw new Error("Firestore is not initialized.");
-  await updateApplicationStatusTransaction(db, docRef, status);
+  if (!profileDb) throw new Error("Firestore is not initialized.");
+  await updateApplicationStatusTransaction(profileDb, docRef, status);
 }
 
 /**
@@ -322,13 +351,13 @@ export async function deleteApplication(
   source: string,
   externalJobId: string
 ): Promise<void> {
-  if (!isFirebaseConfigured() || !db || !uid) {
+  if (!isFirebaseConfigured() || !profileDb || !uid) {
     throw new Error("Firebase is not configured or user is unauthenticated.");
   }
 
   try {
-    const docRef = getApplicationDocRef(uid, source, externalJobId);
-    await deleteDoc(docRef);
+    const docRef = getMutationApplicationRef(profileDb, uid, source, externalJobId);
+    await liteDeleteDoc(docRef);
   } catch (error) {
     console.error("AppliedYet: Failed to delete application:", error);
     throw error;
@@ -340,11 +369,11 @@ export async function deleteApplicationByDocumentId(
   uid: string,
   documentId: string
 ): Promise<void> {
-  if (!isFirebaseConfigured() || !db || !uid) {
+  if (!isFirebaseConfigured() || !profileDb || !uid) {
     throw new Error("Firebase is not configured or user is unauthenticated.");
   }
 
-  await deleteDoc(getApplicationDocumentIdRef(uid, documentId));
+  await liteDeleteDoc(getMutationApplicationDocumentIdRef(profileDb, uid, documentId));
 }
 
 /**

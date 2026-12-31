@@ -1,4 +1,4 @@
-import { runTransaction, serverTimestamp, type DocumentReference, type Firestore, type WithFieldValue } from "firebase/firestore";
+import { runTransaction, serverTimestamp, type DocumentReference, type Firestore, type WithFieldValue } from "firebase/firestore/lite";
 import type { Application, ApplicationStatus } from "../types/application";
 import { createApplicationStatusUpdate } from "./applicationStatusUpdate";
 
